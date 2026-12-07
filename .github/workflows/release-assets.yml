@@ -30,6 +30,10 @@ on:
         description: "Release 还是草稿时，附件与更新元数据齐备后公开发布"
         default: false
         type: boolean
+      macos_intel_fallback:
+        description: "Use Intel runners for both macOS targets when Apple Silicon runners are unavailable"
+        default: false
+        type: boolean
 
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
@@ -254,7 +258,7 @@ jobs:
     needs: prepare
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
     name: macOS build (${{ matrix.target }})
-    runs-on: ${{ matrix.target == 'x86_64-apple-darwin' && 'macos-15-intel' || 'macos-15' }}
+    runs-on: ${{ (inputs.macos_intel_fallback || matrix.target == 'x86_64-apple-darwin') && 'macos-15-intel' || 'macos-15' }}
     strategy:
       matrix:
         target: [x86_64-apple-darwin, aarch64-apple-darwin]
