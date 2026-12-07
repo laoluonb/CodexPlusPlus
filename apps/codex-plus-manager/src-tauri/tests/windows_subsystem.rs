@@ -359,7 +359,8 @@ fn github_release_workflow_builds_one_universal_macos_dmg() {
 
     // 发布产物仍是单个通用包，不应恢复分架构安装包。
     assert!(!workflow.contains("matrix.arch"));
-    assert!(!workflow.contains("macos-15-intel"));
+    // Build runners can differ; both target binaries still feed one universal DMG.
+    assert!(workflow.contains("runs-on: macos-15-intel"));
 }
 
 #[test]
