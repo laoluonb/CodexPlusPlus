@@ -252,7 +252,8 @@ jobs:
     # 这里是唯一的编译检查。双架构通用包（ad-hoc 签名）只在手动触发时打，发版走 release-assets.yml。
     name: macOS DMG (universal)
     # macos-14 镜像 2026-11-02 退役，期间还有计划性停机（任务分配 runner 前就被取消）。
-    runs-on: macos-15
+    # macos-15 现为 ARM；原生检查使用 Intel 池，避免 ARM 容量不足导致排队取消。
+    runs-on: macos-15-intel
     env:
       # 与 Info.plist 的 LSMinimumSystemVersion 一致，不随 runner 的 SDK 抬高 C 依赖的最低系统版本。
       MACOSX_DEPLOYMENT_TARGET: "12.0"
