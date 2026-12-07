@@ -9,11 +9,14 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use time::{Date, Duration, format_description::well_known::Iso8601};
 
 use crate::gateway::store::{GatewaySettings, ProviderPrice};
 use crate::request_log::RequestLogEntry;
 
 const USAGE_FILE: &str = "gateway-usage.json";
+const UNDATED_USAGE_DAY: &str = "1970-01-01";
+const MAX_CHART_DAYS: i64 = 3700;
 
 /// 一组请求的累计数字。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +44,8 @@ pub struct UsageCounts {
     /// 其中成功的生图请求（生图一般不返回 token，只能按次数看）。
     #[serde(default, skip_serializing_if = "is_zero")]
     pub images: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_metered_calls: Option<u64>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -58,6 +63,9 @@ impl UsageCounts {
         self.duration_ms += other.duration_ms;
         self.timed_calls += other.timed_calls;
         self.images += other.images;
+        if let Some(metered) = other.token_metered_calls {
+            self.token_metered_calls = Some(self.token_metered_calls.unwrap_or(0) + metered);
+        }
     }
 }
 
@@ -84,6 +92,8 @@ struct UsageFile {
     /// `YYYY-MM-DD`（本地日期）→ 当天各组合的累计。
     #[serde(default)]
     days: BTreeMap<String, Vec<UsageRow>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hourly: BTreeMap<String, BTreeMap<u8, UsageCounts>>,
     /// 不认识的顶层字段原样保留。
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
@@ -127,10 +137,25 @@ impl UsageStore {
 
     /// 记一个请求。`day` 是本地日期 `YYYY-MM-DD`。
     pub fn record(&self, day: &str, row: UsageRow) -> anyhow::Result<()> {
+        self.record_at(day, None, row)
+    }
+
+    fn record_at(&self, day: &str, hour: Option<u8>, row: UsageRow) -> anyhow::Result<()> {
         let _guard = write_lock()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut file = self.load()?;
+        if let Some(hour) = hour {
+            file.hourly
+                .entry(day.to_string())
+                .or_default()
+                .entry(hour)
+                .or_default()
+                .add(&row.counts);
+            while file.hourly.len() > 2 {
+                file.hourly.pop_first();
+            }
+        }
         let rows = file.days.entry(day.to_string()).or_default();
         match rows.iter_mut().find(|known| {
             known.agent == row.agent
@@ -162,28 +187,48 @@ impl UsageStore {
         gateway: &GatewaySettings,
     ) -> anyhow::Result<UsageSummary> {
         let file = self.load()?;
-        let first = match days {
-            Some(days) => shift_day(today, -(i64::from(days.max(1)) - 1)),
-            None => file
-                .days
-                .keys()
-                .next()
-                .cloned()
-                .unwrap_or_else(|| today.to_string()),
-        };
+        let today_date = Date::parse(today, &Iso8601::DATE)?;
+        let first = days.map(|days| {
+            today_date.saturating_sub(Duration::days(i64::from(days.saturating_sub(1))))
+        });
         let mut summary = UsageSummary::default();
-        let mut day = first.clone();
-        // 逐天补齐，没有请求的日子也画一根空柱子。
-        let mut guard = 0;
-        while day.as_str() <= today && guard < 3700 {
-            let rows = file.days.get(&day).cloned().unwrap_or_default();
+        if days == Some(1) {
+            summary.hours = Some(
+                file.hourly
+                    .get(today)
+                    .into_iter()
+                    .flatten()
+                    .map(|(&hour, &counts)| UsageHour { hour, counts })
+                    .collect(),
+            );
+        }
+        let mut dated_counts = BTreeMap::new();
+        for (day, rows) in &file.days {
+            if rows.is_empty() {
+                continue;
+            }
+            // 旧版本可能把零时间戳按本地时区记在纪元当天或前一天。
+            let date = match day.as_str() {
+                UNDATED_USAGE_DAY | "1969-12-31" => None,
+                _ => Date::parse(day, &Iso8601::DATE)
+                    .ok()
+                    .filter(|date| date.to_string() == *day),
+            };
+            match date {
+                Some(date) if date > today_date || first.is_some_and(|first| date < first) => {
+                    continue;
+                }
+                None if first.is_some() => continue,
+                _ => {}
+            }
             let mut counts = UsageCounts::default();
-            for row in &rows {
+            for row in rows {
                 counts.add(&row.counts);
                 summary.totals.add(&row.counts);
-                let price = gateway
-                    .provider(&row.provider_id)
-                    .and_then(|provider| provider.price_for(&row.model));
+                let price = match gateway.provider(&row.provider_id) {
+                    Some(provider) => provider.price_for(&row.model),
+                    None => gateway.forgotten_price_for(&row.provider_id, &row.model),
+                };
                 add_group(
                     &mut summary.by_agent,
                     &row.agent,
@@ -208,13 +253,48 @@ impl UsageStore {
                 if let Some(price) = price {
                     add_cost(&mut summary.costs, price, &row.counts);
                 }
+                if date.is_none() {
+                    continue;
+                }
+                summary.daily_routes.push(UsageRouteDay {
+                    date: day.clone(),
+                    agent: row.agent.clone(),
+                    provider_id: row.provider_id.clone(),
+                    provider: row.provider.clone(),
+                    model: row.model.clone(),
+                    counts: row.counts,
+                });
             }
-            summary.days.push(UsageDay {
-                date: day.clone(),
-                counts,
+            if let Some(date) = date {
+                dated_counts.insert(date, counts);
+            }
+        }
+        // 「全部」的图表截止到最近一个有记录的日期。
+        let chart_last = if first.is_none() {
+            dated_counts
+                .last_key_value()
+                .map_or(today_date, |(&date, _)| date)
+        } else {
+            today_date
+        };
+        let chart_first = first
+            .or_else(|| dated_counts.first_key_value().map(|(&date, _)| date))
+            .unwrap_or(chart_last)
+            .max(chart_last.saturating_sub(Duration::days(MAX_CHART_DAYS - 1)));
+        summary.days = std::iter::successors(Some(chart_first), |date| date.next_day())
+            .take_while(|date| *date <= chart_last)
+            .map(|date| UsageDay {
+                date: date.to_string(),
+                counts: dated_counts.get(&date).copied().unwrap_or_default(),
+            })
+            .collect();
+        if let (Some(first), Some(last)) =
+            (summary.daily_routes.first(), summary.daily_routes.last())
+        {
+            summary.observed_date_range = Some(UsageDateRange {
+                first: first.date.clone(),
+                last: last.date.clone(),
             });
-            day = shift_day(&day, 1);
-            guard += 1;
         }
         for groups in [
             &mut summary.by_agent,
@@ -267,9 +347,10 @@ pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<
     if usage.input_tokens == 0 && usage.output_tokens == 0 {
         return None;
     }
-    let price = gateway
-        .provider(&entry.relay_id)?
-        .price_for(entry.usage_model())?;
+    let price = match gateway.provider(&entry.relay_id) {
+        Some(provider) => provider.price_for(entry.usage_model()),
+        None => gateway.forgotten_price_for(&entry.relay_id, entry.usage_model()),
+    }?;
     let counts = UsageCounts {
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
@@ -326,29 +407,62 @@ pub struct UsageCost {
     pub amount: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRouteDay {
+    pub date: String,
+    pub agent: String,
+    pub provider_id: String,
+    pub provider: String,
+    pub model: String,
+    #[serde(flatten)]
+    pub counts: UsageCounts,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UsageDateRange {
+    pub first: String,
+    pub last: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UsageHour {
+    pub hour: u8,
+    #[serde(flatten)]
+    pub counts: UsageCounts,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageSummary {
     pub totals: UsageCounts,
     pub days: Vec<UsageDay>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hours: Option<Vec<UsageHour>>,
     pub by_agent: Vec<UsageGroup>,
     pub by_provider: Vec<UsageGroup>,
     pub by_model: Vec<UsageGroup>,
     /// 只统计填了价格的网关供应商。
     pub costs: Vec<UsageCost>,
+    pub daily_routes: Vec<UsageRouteDay>,
+    /// Bounds of observed rows, not a claim of uninterrupted capture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_date_range: Option<UsageDateRange>,
+}
+
+fn local_day_and_hour(timestamp_ms: u64) -> rusqlite::Result<(String, u8)> {
+    rusqlite::Connection::open_in_memory()?.query_row(
+        "SELECT date(?1 / 1000, 'unixepoch', 'localtime'), CAST(strftime('%H', ?1 / 1000, 'unixepoch', 'localtime') AS INTEGER)",
+        [i64::try_from(timestamp_ms).unwrap_or(i64::MAX)],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
 }
 
 /// 本地日期（`YYYY-MM-DD`）。
 pub fn local_day(timestamp_ms: u64) -> String {
-    rusqlite::Connection::open_in_memory()
-        .and_then(|connection| {
-            connection.query_row(
-                "SELECT date(?1 / 1000, 'unixepoch', 'localtime')",
-                [timestamp_ms as i64],
-                |row| row.get::<_, String>(0),
-            )
-        })
-        .unwrap_or_else(|_| "1970-01-01".to_string())
+    local_day_and_hour(timestamp_ms)
+        .map(|(day, _)| day)
+        .unwrap_or_else(|_| UNDATED_USAGE_DAY.to_string())
 }
 
 /// 日期加减天数。
@@ -393,6 +507,7 @@ pub fn record_entry_in(store: &UsageStore, entry: &RequestLogEntry) -> anyhow::R
             duration_ms: entry.duration_ms,
             timed_calls: u64::from(entry.duration_ms > 0),
             images: u64::from(entry.success && entry.is_image()),
+            token_metered_calls: Some(u64::from(entry.usage.is_some())),
         },
         extra: Default::default(),
     };
@@ -401,7 +516,13 @@ pub fn record_entry_in(store: &UsageStore, entry: &RequestLogEntry) -> anyhow::R
     } else {
         entry.started_at_ms
     };
-    store.record(&local_day(timestamp), row)
+    if timestamp == 0 {
+        return store.record(UNDATED_USAGE_DAY, row);
+    }
+    match local_day_and_hour(timestamp) {
+        Ok((day, hour)) => store.record_at(&day, Some(hour), row),
+        Err(_) => store.record(UNDATED_USAGE_DAY, row),
+    }
 }
 
 #[cfg(test)]
@@ -411,6 +532,146 @@ mod tests {
     use crate::request_log::RequestUsage;
     use crate::settings::RelayProfile;
 
+    #[test]
+    fn all_time_totals_are_independent_of_unknown_dates_and_chart_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(dir.path().join(USAGE_FILE));
+        let gateway = GatewaySettings::default();
+        let record = |date, calls| {
+            let mut row = UsageRow::default();
+            row.counts.calls = calls;
+            store.record(date, row).unwrap();
+        };
+        let today = "2026-12-02";
+        record("1969-12-31", 1);
+        record("1970-01-01", 4);
+        record("2026-02-30", 2);
+        record("2026-11-30", 5);
+        record(today, 8);
+        record("2040-01-02", 16);
+        let original = std::fs::read(&store.path).unwrap();
+
+        let all = store.summary(today, None, &gateway).unwrap();
+        assert_eq!(all.totals.calls, 20);
+        assert_eq!(all.by_provider[0].counts.calls, 20);
+        assert_eq!(all.days.len(), 3);
+        assert_eq!(all.days[0].date, "2026-11-30");
+        assert_eq!(all.days[1].counts.calls, 0);
+        assert_eq!(all.days[2].counts.calls, 8);
+        assert_eq!(all.daily_routes.len(), 2);
+        assert_eq!(all.observed_date_range.unwrap().first, "2026-11-30");
+
+        let recent = store.summary(today, Some(7), &gateway).unwrap();
+        assert_eq!(recent.totals.calls, 13);
+        assert_eq!(recent.days[0].date, "2026-11-26");
+        assert_eq!(std::fs::read(&store.path).unwrap(), original);
+
+        record("2010-01-01", 11);
+        let mut file = store.load().unwrap();
+        file.days.insert("2039-12-31".into(), Vec::new());
+        store.save(&file).unwrap();
+        let query_day = "2040-01-01";
+        let all = store.summary(query_day, None, &gateway).unwrap();
+        assert_eq!(all.totals.calls, 31);
+        assert_eq!(all.days.len(), MAX_CHART_DAYS as usize);
+        assert_eq!(all.days.last().unwrap().date, today);
+        assert_eq!(all.days.last().unwrap().counts.calls, 8);
+        assert_eq!(all.daily_routes[0].date, "2010-01-01");
+        let recent = store.summary(query_day, Some(7), &gateway).unwrap();
+        assert_eq!(recent.days.last().unwrap().date, query_day);
+        assert_eq!(recent.totals.calls, 0);
+    }
+
+    #[test]
+    fn today_returns_observed_hours_without_allocating_legacy_daily_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(dir.path().join(USAGE_FILE));
+        let mut request = entry(Some("codex"), "relay", 30, 15, 10);
+        let (local_day, local_hour) = local_day_and_hour(request.timestamp_ms).unwrap();
+        let gateway = GatewaySettings::default();
+
+        store
+            .record(
+                &local_day,
+                UsageRow {
+                    counts: UsageCounts {
+                        calls: 1,
+                        input_tokens: 20,
+                        ..UsageCounts::default()
+                    },
+                    ..UsageRow::default()
+                },
+            )
+            .unwrap();
+        request.state = Some("running".into());
+        record_entry_in(&store, &request).unwrap();
+        request.state = None;
+        record_entry_in(&store, &request).unwrap();
+        record_entry_in(&store, &request).unwrap();
+
+        let summary = store.summary(&local_day, Some(1), &gateway).unwrap();
+        assert_eq!(summary.totals.calls, 3);
+        let hours = summary.hours.unwrap();
+        assert_eq!(hours.len(), 1);
+        assert_eq!(hours[0].hour, local_hour);
+        assert_eq!(hours[0].counts.calls, 2);
+        assert_eq!(hours[0].counts.input_tokens, 60);
+        assert!(
+            store
+                .summary(&local_day, Some(7), &gateway)
+                .unwrap()
+                .hours
+                .is_none()
+        );
+        store.clear().unwrap();
+        assert!(
+            store
+                .summary(&local_day, Some(1), &gateway)
+                .unwrap()
+                .hours
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn costs_survive_provider_deletion_via_forgotten_prices() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(temp.path().join("usage.json"));
+        record_entry_in(&store, &entry(Some("claude"), "ds", 1_000_000, 200_000, 400_000)).unwrap();
+
+        let day = local_day(1_790_000_000_000);
+        let mut gateway = GatewaySettings::default();
+        let mut provider = GatewayProvider::new(
+            RelayProfile {
+                id: "ds".to_string(),
+                ..RelayProfile::default()
+            },
+            "",
+        );
+        provider.price = Some(ProviderPrice {
+            currency: "cny".to_string(),
+            input: 2.0,
+            cached_input: 0.5,
+            output: 8.0,
+        });
+        gateway.providers.push(provider);
+        let summary = store.summary(&day, Some(7), &gateway).unwrap();
+        assert_eq!(summary.costs.len(), 1);
+        assert!((summary.costs[0].amount - 3.0).abs() < 1e-9);
+
+        // 供应商被删（如账号退出登录）后，旧记录仍按存档的原价估算费用。
+        assert!(super::super::apply::forget_provider_in(&mut gateway, "ds"));
+        assert!(gateway.provider("ds").is_none());
+        assert!(gateway.forgotten_price_for("ds", "deepseek-v4-pro").is_some());
+        let summary = store.summary(&day, Some(7), &gateway).unwrap();
+        assert_eq!(summary.costs.len(), 1);
+        assert_eq!(summary.costs[0].currency, "CNY");
+        assert!((summary.costs[0].amount - 3.0).abs() < 1e-9);
+        // 没存档的供应商（没填过价格）照旧没有费用。
+        assert!(gateway.forgotten_price_for("codex-relay", "gpt-6.1-sol").is_none());
+    }
+
     fn entry(
         agent: Option<&str>,
         relay: &str,
@@ -419,6 +680,8 @@ mod tests {
         cached: u64,
     ) -> RequestLogEntry {
         RequestLogEntry {
+            route: None,
+            context_summary: None,
             id: "id".to_string(),
             timestamp_ms: 1_790_000_000_000,
             started_at_ms: 0,
@@ -440,6 +703,7 @@ mod tests {
             attempt_details: Vec::new(),
             state: None,
             first_token_ms: None,
+            upstream_started_at_ms: None,
             estimated_output_tokens: None,
             phase: None,
             error: None,
@@ -488,6 +752,8 @@ mod tests {
         let day = local_day(1_790_000_000_000);
         let mut gateway = GatewaySettings::default();
         gateway.providers.push(GatewayProvider {
+            linked_codex_relay: None,
+            owner: String::new(),
             enabled: true,
             source: String::new(),
             model_prices: Default::default(),
@@ -508,12 +774,14 @@ mod tests {
             newapi_access: None,
             subscription_policy: None,
             upstream_meta: Default::default(),
+            upstream_reasoning: None,
             auto_compact: Default::default(),
             relay: RelayProfile {
                 id: "ds".to_string(),
                 ..RelayProfile::default()
             },
             extra: Default::default(),
+            credentials: Default::default(),
         });
         let summary = store.summary(&day, Some(7), &gateway).unwrap();
         assert_eq!(summary.days.len(), 7);

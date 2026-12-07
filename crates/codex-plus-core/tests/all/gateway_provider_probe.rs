@@ -1,4 +1,4 @@
-//! 供应商池的「测试」：按这家供应商的协议、代理和 Key 发一条很短的请求，
+//! 共享供应商的「测试」：按这家供应商的协议、代理和 Key 发一条很短的请求，
 //! 报出成功 / 失败、状态码、耗时、回复和排查分类；测试请求不碰 Key 池的冷却、
 //! 限速名额、会话固定和测速。
 //!
@@ -242,7 +242,7 @@ async fn auth_failure_uses_only_the_chosen_key_and_names_it() {
         key_id: "key-1".into(),
         fingerprint: key_pool::fingerprint(KEY_A),
     };
-    key_pool::record_success(&first_key, Some("probe-conversation"));
+    key_pool::record_success(&first_key, "", Some("probe-conversation"));
     let upstream = tokio::spawn(serve(
         listener,
         vec![reply(

@@ -12,14 +12,11 @@
 }
 
 :root .shell .ext-hero-lead {
-  overflow: hidden;
   min-width: 0;
   margin: 0;
   color: hsl(var(--muted-foreground));
   font-size: 12.5px;
   line-height: 1.5;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   cursor: default;
 }
 
@@ -118,12 +115,6 @@
 :root .shell .user-script-menu-spacer {
   width: 28px;
   flex: none;
-}
-
-:root .shell .ext-row-chevron {
-  width: 16px;
-  height: 16px;
-  color: hsl(var(--muted-foreground));
 }
 
 /* 行内展开（拓展设置、管理面板、dsh 插件明细）：跟在行下面，缩进到文字列。 */
@@ -303,9 +294,11 @@
 }
 
 :root .shell .cx-skill-failures {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   max-height: 120px;
   margin: 2px 0 0;
-  padding-left: 16px;
   overflow: auto;
 }
 
@@ -317,6 +310,13 @@
 
 :root .shell .mg-skills-page .cx-filters-trailing .mg-icon-button {
   color: hsl(var(--muted-foreground));
+}
+
+/* 「匹配仓库」带文字，和旁边的图标按钮同高。 */
+:root .shell .mg-skills-page .cx-filters-trailing .cx-skill-match {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12.5px;
 }
 
 /* ── 会话 ────────────────────────────────────────────────────── */
@@ -418,6 +418,13 @@
   color: hsl(var(--foreground));
 }
 
+/* 「全部」页签只显示前 300 个时的说明。 */
+:root .shell .cx-session-limit {
+  margin: 0 0 8px;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+}
+
 /* 「按项目 / 按时间」：工具条里的两段小切换。 */
 :root .shell .cx-session-mode {
   display: inline-flex;
@@ -473,7 +480,7 @@
   flex: 1 1 auto;
 }
 
-:root .shell .cx-session-selection .mg-session-danger:not(:disabled) {
+:root .shell .cx-session-selection .mg-danger-button:not(:disabled) {
   border-color: hsl(var(--status-error) / 0.45);
   color: hsl(var(--status-error));
 }

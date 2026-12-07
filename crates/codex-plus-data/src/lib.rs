@@ -36,6 +36,14 @@ pub use session_relocate::{
     SessionRelocationRoot, apply_session_relocation, plan_session_relocation,
 };
 pub use storage::{
-    LocalSession, LocalSessionPage, LocalSessionPager, SQLiteStorageAdapter, delete_local_from_paths,
+    LocalSession, LocalSessionFilter, LocalSessionPage, LocalSessionPager, SQLiteStorageAdapter,
+    delete_local_from_paths, normalized_project_path,
     local_session_titles,
 };
+
+/// 测试不许碰用户的真实目录：main 之前进家目录沙箱（见 `codex_plus_core::test_sandbox`）。
+#[cfg(test)]
+#[ctor::ctor]
+fn enter_test_sandbox() {
+    codex_plus_core::test_sandbox::enter();
+}

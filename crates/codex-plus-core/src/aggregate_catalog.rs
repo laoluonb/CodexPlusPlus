@@ -1,5 +1,5 @@
 //! 按模型聚合：发布带供应商身份的模型目录，并精确解析到成员与真实模型。
-//! 模型聚合和供应商池策略互斥；未带绑定身份的请求不能进入轮转池。
+//! 模型聚合和共享供应商策略互斥；未带绑定身份的请求不能进入轮转池。
 //!
 //! 聚合解析规则：
 //! - `cpx-<成员>/<模型>` 按成员前缀精确归因；解析不出来（成员被移除、模型被移出列表、
@@ -547,7 +547,9 @@ pub fn build_catalog_json(
     if models.is_empty() {
         anyhow::bail!("按模型聚合至少需要一个成员模型，请先填写成员供应商的模型列表");
     }
-    Ok(serde_json::to_string_pretty(&json!({ "models": models }))?)
+    let mut catalog = json!({ "models": models });
+    crate::relay_config::fill_required_catalog_fields(&mut catalog);
+    Ok(serde_json::to_string_pretty(&catalog)?)
 }
 
 /// apply 流程只拿到活动 RelayProfile；从持久化 settings 取出成员引用，
@@ -854,22 +856,60 @@ pub fn catalog_summary(
     }))
 }
 
+/// 官方池成员补的 GPT-6.2 Fast 档位，只解析一次。内置资产解析失败只可能是改坏了 JSON，
+/// 按空表处理（不补档位），`gpt62_fast_tiers_reach_the_gateway_catalog` 会兜住。
+fn official_fast_defaults() -> &'static Map<String, Value> {
+    static DEFAULTS: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(|| {
+        crate::relay_config::parse_model_metadata_map(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/gpt62-model-metadata-compat.json"
+        )))
+        .unwrap_or_default()
+    })
+}
+
 pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Value> {
     let entries = profile_catalog_entries(profile)?;
     if entries.is_empty() {
         return Ok(json!({ "models": [] }));
     }
     let fallback = parse_window_token(&profile.context_window);
-    // 聚合不适用供应商级 Multi-Agent 选择（#2683）：成员可能跨上游，保持钉 v1。
+    // 透传供应商级 Multi-Agent 协议选择（#3486）：旧聚合路径（build_aggregate_catalog）会在
+    // 外层统一钉 v1，而共享网关单供应商条目需要保留成员的 v1/v2 选择（模型级覆盖仍优先）。
+    let provider_multi_agent = match profile.multi_agent.trim() {
+        "v1" | "v2" => Some(profile.multi_agent.trim()),
+        _ => None,
+    };
     let catalog_json = build_model_catalog_json_with_capabilities(
         &entries,
         fallback,
         None,
         Some(false),
         false,
-        None,
+        provider_multi_agent,
     );
-    let metadata = crate::relay_config::parse_model_metadata_map(&profile.model_metadata)?;
+    let mut metadata = crate::relay_config::parse_model_metadata_map(&profile.model_metadata)?;
+    // 官方池成员同步的是模型 ID，不一定有同版本的本机目录。只补已知型号的
+    // 官方 Fast 档位，不把同家族旧模板的能力移给未知型号或第三方供应商。
+    if crate::official_login::member_uses_official_login_transport(profile) {
+        let fast_defaults = official_fast_defaults();
+        for entry in &entries {
+            let slug = entry.slug.to_ascii_lowercase();
+            let Some(defaults) = fast_defaults.get(&slug) else {
+                continue;
+            };
+            if crate::model_suffix::requires_bundled_metadata_catalog(&slug) {
+                continue;
+            }
+            let fields = metadata.entry(slug).or_insert_with(|| json!({}));
+            if fields.get("service_tiers").is_none() && fields.get("additional_speed_tiers").is_none()
+            {
+                fields["service_tiers"] = defaults["service_tiers"].clone();
+                fields["additional_speed_tiers"] = defaults["additional_speed_tiers"].clone();
+            }
+        }
+    }
     let catalog_json =
         crate::relay_config::apply_model_metadata_overrides(&catalog_json, &metadata)?;
     let catalog_json =
