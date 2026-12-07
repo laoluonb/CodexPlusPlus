@@ -398,7 +398,10 @@ fn relay_settings_keeps_profile_config_and_auth_files_isolated() {
     assert!(app_tsx.contains("return \"apply_relay_injection\""));
     assert!(app_tsx.contains("const createNewAggregateProfile = (mode: AggregateMode)"));
     assert!(app_tsx.contains("onClick={() => createNewAggregateProfile("));
-    assert!(app_tsx.contains("已打开聚合供应商详情"));
+    // 上游改成直接打开编辑弹窗，不再显示旧的「已打开详情」提示。
+    assert!(app_tsx.contains("setNewProfileDraft(draft);"));
+    assert!(app_tsx.contains("const detailProfile = newProfileDraft ||"));
+    assert!(app_tsx.contains("profile={detailProfile}"));
     assert!(editing_ts.contains(
         "buildRelayConfigToml(profile, { includeBearerToken: !profile.noAuth, requiresOpenAiAuth: false })"
     ));
