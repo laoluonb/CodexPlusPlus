@@ -202,6 +202,7 @@
       } else if (matchesApiPreset) {
         patch.baseUrl = "";
       }
+      if (Object.entries(patch).every(([key, value]) => current[key] === value)) return;
       void setCodexPlusDictationFields(patch, true);
     }
   }

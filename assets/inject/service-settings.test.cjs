@@ -154,6 +154,14 @@ async function runServiceSettingsTests() {
     assert.deepEqual(h.posts.at(-1), ["/settings/set", { dictation: { apiKey: "" } }]);
   }
 
+  // 已是 API 服务时，切到「自定义」仍须清除命中的预设地址，不能被无效写入过滤吞掉。
+  {
+    const h = harness({ settings: { dictation: { provider: "api", baseUrl: "https://api.groq.com/openai/v1", model: "whisper-large-v3-turbo" } } });
+    h.context.applyCodexPlusDictationPreset("custom");
+    await flush();
+    assert.deepEqual(h.posts, [["/settings/set", { dictation: { provider: "api", baseUrl: "" } }]]);
+  }
+
   // 7. 原生浏览器状态：只读，文案与管理器一致；读失败显示检测失败。
   {
     const h = harness({ windows: true, respond: (path) => (path === "/native-browser/status" ? {
