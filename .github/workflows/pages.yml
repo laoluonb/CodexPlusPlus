@@ -52,6 +52,23 @@ jobs:
         with:
           path: site
 
+      # 上传成功后，按 run 查询的制品列表偶尔尚未可见；直接部署会误报找不到 github-pages。
+      - name: Wait for Pages artifact visibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 15); do
+            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+              --jq '[.artifacts[] | select(.name == "github-pages" and .expired == false)] | length')
+            if [ "$count" = "1" ]; then exit 0; fi
+            if [ "$count" -gt 1 ]; then echo "发现重复 Pages 制品，停止部署" >&2; exit 1; fi
+            sleep 4
+          done
+          echo "Pages 制品上传后仍不可见，停止部署" >&2
+          exit 1
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

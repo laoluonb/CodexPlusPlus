@@ -4,10 +4,6 @@ type CommandResult = {
   [key: string]: unknown;
 };
 
-export function isTauri(): boolean {
-  return false;
-}
-
 const ok = <T extends Record<string, unknown>>(payload: T = {} as T): CommandResult & T => ({
   status: "ok",
   message: "演示模式",
