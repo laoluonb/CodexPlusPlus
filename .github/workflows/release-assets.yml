@@ -638,6 +638,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux-jammy-release
+          cache-on-failure: true
 
       - name: Install build and GUI verification dependencies
         run: |
@@ -685,6 +686,8 @@ jobs:
           mkdir -p work/appimage-extracted
           (cd work/appimage-extracted && "$image" --appimage-extract >/dev/null)
           chmod +x work/appimage-extracted/squashfs-root/AppRun
+          test -f work/appimage-extracted/squashfs-root/usr/lib/libfribidi.so.0
+          failed=()
           for distro in ubuntu:22.04 debian:12 ubuntu:24.04 fedora:latest; do
             label="${distro//[:\/]/-}"
             docker run --rm -v "$GITHUB_WORKSPACE:/project" -w /project \
@@ -703,8 +706,12 @@ jobs:
                 chown verifier:verifier "/project/work/verify-$VERIFY_LABEL"
                 runuser -u verifier -- xvfb-run -a dbus-run-session -- bash scripts/tests/linux-gui-smoke.sh \
                   work/appimage-extracted/squashfs-root/AppRun "/project/work/verify-$VERIFY_LABEL"
-              '
+              ' || failed+=("$distro")
           done
+          if (( ${#failed[@]} )); then
+            echo "::error::AppImage startup verification failed on: ${failed[*]}"
+            exit 1
+          fi
       - name: Upload verified AppImage
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
