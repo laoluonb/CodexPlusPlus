@@ -29,21 +29,21 @@ jobs:
           (cd work && "$image" --appimage-extract >/dev/null)
           docker run --rm -v "$GITHUB_WORKSPACE:/project" -w /project fedora:latest bash -c '
             set -eu
-            dnf -q install -y xorg-x11-server-Xvfb xorg-x11-xauth xdotool ImageMagick dbus-daemon dejavu-sans-fonts mesa-libGL mesa-libEGL mesa-dri-drivers nss shadow-utils util-linux glx-utils egl-utils
+            dnf -q install -y xorg-x11-server-Xvfb xorg-x11-xauth xdotool ImageMagick dbus-daemon dejavu-sans-fonts mesa-libGL mesa-libEGL mesa-dri-drivers nss shadow-utils util-linux glx-utils egl-utils libwayland-server libwayland-client libwayland-cursor libwayland-egl libxcb
             useradd -m -u 1001 verifier
             d=/project/work/squashfs-root
             mkdir -p /project/work/fedora
             chown verifier /project/work/fedora
             runuser -u verifier -- xvfb-run -a eglinfo -B 2>&1 | grep -E "vendor|version|X11|swrast|failed" || true
-            for mode in baseline x11 host-libs non-composited; do
+            for mode in surfaceless host-libs host-libs-surfaceless; do
               echo "=== $mode ==="
               mkdir -p "/project/work/fedora/$mode"
               chown verifier "/project/work/fedora/$mode"
               options=(EGL_LOG_LEVEL=debug)
               case "$mode" in
-                x11) options+=(EGL_PLATFORM=x11 GDK_BACKEND=x11) ;;
+                surfaceless) options+=(EGL_PLATFORM=surfaceless) ;;
                 host-libs) options+=(EGL_PLATFORM=x11 GDK_BACKEND=x11); mkdir -p /project/work/without-bundled-wsi; find "$d/usr/lib" -maxdepth 1 \( -name "libwayland*.so*" -o -name "libxcb*.so*" \) -exec mv -t /project/work/without-bundled-wsi {} + ;;
-                non-composited) find /project/work/without-bundled-wsi -maxdepth 1 -type f -exec mv -t "$d/usr/lib" {} +; options+=(WEBKIT_DISABLE_COMPOSITING_MODE=1) ;;
+                host-libs-surfaceless) options+=(EGL_PLATFORM=surfaceless) ;;
               esac
               runuser -u verifier -- env "${options[@]}" xvfb-run -a dbus-run-session -- bash scripts/tests/linux-gui-smoke.sh "$d/AppRun" "/project/work/fedora/$mode" || true
             done
