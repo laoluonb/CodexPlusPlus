@@ -24,6 +24,19 @@ config="$(node -e '
 npm exec -- tauri bundle --bundles appimage --config "$config"
 mapfile -t images < <(find "$ROOT/target/release/bundle/appimage" -maxdepth 1 -type f -name '*.AppImage')
 test "${#images[@]}" -eq 1
-mkdir -p "$ROOT/dist/release"
-cp "${images[0]}" "$ROOT/dist/release/CodexPlusPlus-${version}-linux-x86_64.AppImage"
-chmod +x "$ROOT/dist/release/CodexPlusPlus-${version}-linux-x86_64.AppImage"
+# Use the host's display libraries so its EGL/Mesa drivers load compatible versions.
+mapfile -t appdirs < <(find "$ROOT/target/release/bundle/appimage" -maxdepth 1 -type d -name '*.AppDir')
+test "${#appdirs[@]}" -eq 1
+appdir="${appdirs[0]}"
+mkdir -p "$ROOT/work" "$ROOT/dist/release"
+repack="$(mktemp -d "$ROOT/work/appimage-repack.XXXXXX")"
+mkdir "$repack/bundled-display-libs"
+find "$appdir/usr/lib" -maxdepth 1 \( -name 'libwayland*.so*' -o -name 'libxcb*.so*' \) \
+    -exec mv -t "$repack/bundled-display-libs" -- {} +
+mksquashfs "$appdir" "$repack/filesystem.squashfs" -noappend -all-root -no-xattrs -comp xz
+offset="$("${images[0]}" --appimage-offset)"
+[[ "$offset" =~ ^[1-9][0-9]*$ ]]
+output="$ROOT/dist/release/CodexPlusPlus-${version}-linux-x86_64.AppImage"
+head -c "$offset" "${images[0]}" > "$output"
+cat "$repack/filesystem.squashfs" >> "$output"
+chmod +x "$output"

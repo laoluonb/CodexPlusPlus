@@ -698,10 +698,13 @@ jobs:
                   apt-get update -qq
                   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
                     xvfb xauth xdotool imagemagick dbus-x11 fonts-dejavu-core \
-                    libgl1 libegl1 libegl-mesa0 libgl1-mesa-dri libnss3 passwd util-linux
+                    libgl1 libegl1 libegl-mesa0 libgl1-mesa-dri libnss3 passwd util-linux \
+                    libwayland-client0 libwayland-server0 libwayland-cursor0 libwayland-egl1 \
+                    libxcb-shm0 libxcb-render0 libxcb-randr0
                 else
                   dnf install -y xorg-x11-server-Xvfb xorg-x11-xauth xdotool ImageMagick \
-                    dbus-daemon dejavu-sans-fonts mesa-libGL mesa-libEGL mesa-dri-drivers nss shadow-utils util-linux
+                    dbus-daemon dejavu-sans-fonts mesa-libGL mesa-libEGL mesa-dri-drivers nss shadow-utils util-linux \
+                    libwayland-client libwayland-server libwayland-cursor libwayland-egl libxcb
                 fi
                 useradd -m -u 1001 verifier
                 mkdir -p "/project/work/verify-$VERIFY_LABEL"
