@@ -646,7 +646,9 @@ jobs:
             libssl-dev libsqlite3-dev libdbus-1-dev libglib2.0-dev libgtk-3-dev \
             libayatana-appindicator3-dev libjavascriptcoregtk-4.1-dev libwebkit2gtk-4.1-dev \
             libsoup-3.0-dev libz3-dev patchelf librsvg2-dev file dpkg-dev squashfs-tools \
-            xvfb xauth xdotool imagemagick dbus-x11 fonts-dejavu-core
+            xvfb xauth xdotool imagemagick dbus-x11 fonts-dejavu-core \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-tools \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav
       - name: Build tagged application on Ubuntu 22.04
         run: |
           npm ci --prefix apps/codex-plus-manager
