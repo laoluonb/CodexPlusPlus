@@ -671,6 +671,10 @@ jobs:
           cp "$deb" "dist/release/CodexPlusPlus-${version}-linux-ubuntu22.04-amd64.deb"
           xvfb-run -a dbus-run-session -- bash scripts/tests/linux-gui-smoke.sh \
             /usr/bin/codex-plus-plus "$GITHUB_WORKSPACE/work/verify-ubuntu22"
+      - name: Upload verified Ubuntu 22.04 DEB
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" dist/release/*-linux-ubuntu22.04-amd64.deb --clobber --repo "$GITHUB_REPOSITORY"
       - name: Build portable AppImage
         run: bash scripts/installer/linux/build-appimage.sh
       - name: Verify portable AppImage on other distributions
@@ -681,7 +685,7 @@ jobs:
           mkdir -p work/appimage-extracted
           (cd work/appimage-extracted && "$image" --appimage-extract >/dev/null)
           chmod +x work/appimage-extracted/squashfs-root/AppRun
-          for distro in debian:12 ubuntu:24.04 fedora:latest; do
+          for distro in ubuntu:22.04 debian:12 ubuntu:24.04 fedora:latest; do
             label="${distro//[:\/]/-}"
             docker run --rm -v "$GITHUB_WORKSPACE:/project" -w /project \
               -e VERIFY_LABEL="$label" "$distro" bash -c '
@@ -701,10 +705,10 @@ jobs:
                   work/appimage-extracted/squashfs-root/AppRun "/project/work/verify-$VERIFY_LABEL"
               '
           done
-      - name: Upload verified portable assets
+      - name: Upload verified AppImage
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$RELEASE_TAG" dist/release/* --clobber --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "$RELEASE_TAG" dist/release/*.AppImage --clobber --repo "$GITHUB_REPOSITORY"
       - name: Upload Linux verification evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -878,8 +882,9 @@ jobs:
           const assets = (release.assets || [])
             .map((asset) => asset.name)
             .filter((name) => name !== "latest.json")
-            .sort((a, b) => Number(isArm64(a)) - Number(isArm64(b)) ||
-              Number(!a.includes("-ubuntu22.04-")) - Number(!b.includes("-ubuntu22.04-")))
+            // Stable sorts: prefer the Jammy package within each architecture group.
+            .sort((a, b) => Number(!a.includes("-ubuntu22.04-")) - Number(!b.includes("-ubuntu22.04-")))
+            .sort((a, b) => Number(isArm64(a)) - Number(isArm64(b)))
             .map((name) => ({ name, url: `${baseUrl}/${encodeURIComponent(name)}` }));
           const payload = {
             version: `v${version}`,
