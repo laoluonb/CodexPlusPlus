@@ -71,7 +71,8 @@ jobs:
 
   macos:
     name: macOS release deps (${{ matrix.target }})
-    runs-on: ${{ matrix.target == 'x86_64-apple-darwin' && 'macos-15-intel' || 'macos-15' }}
+    # Match the Intel host used for both targets in tagged releases.
+    runs-on: macos-15-intel
     strategy:
       matrix:
         target: [x86_64-apple-darwin, aarch64-apple-darwin]

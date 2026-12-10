@@ -135,6 +135,20 @@ jobs:
         with:
           ref: ${{ env.RELEASE_TAG }}
 
+      # Supplemental builds verify the original tagged installer with current tests.
+      - name: Checkout Windows installer test
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: work/windows-verification
+          sparse-checkout: scripts/tests/windows-installer-processes.ps1
+          sparse-checkout-cone-mode: false
+      - name: Apply Windows installer test
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: Copy-Item work/windows-verification/scripts/tests/windows-installer-processes.ps1 scripts/tests/windows-installer-processes.ps1
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -259,7 +273,7 @@ jobs:
     needs: prepare
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
     name: macOS build (${{ matrix.target }})
-    runs-on: ${{ (inputs.macos_intel_fallback || matrix.target == 'x86_64-apple-darwin') && 'macos-15-intel' || 'macos-15' }}
+    runs-on: ${{ (github.event_name == 'push' || inputs.macos_intel_fallback || matrix.target == 'x86_64-apple-darwin') && 'macos-15-intel' || 'macos-15' }}
     strategy:
       matrix:
         target: [x86_64-apple-darwin, aarch64-apple-darwin]

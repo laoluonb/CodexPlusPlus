@@ -51,7 +51,7 @@ $backup = Join-Path $WorkDir 'codex-plus-plus.previous.exe'
 Add-Type -TypeDefinition @'
 public static class CodexInstallerFixture {
     public static void Main(string[] args) {
-        System.Threading.Thread.Sleep(120000);
+        System.Threading.Thread.Sleep(System.Threading.Timeout.Infinite);
     }
 }
 '@ -OutputAssembly $image -OutputType WindowsApplication
@@ -97,10 +97,17 @@ try {
         $uninstall = Join-Path $WorkDir 'uninstall.exe'
         # NSIS copies its uninstaller to TEMP and exits unless _?= suppresses it.
         $uninstaller = Start-Process -FilePath $uninstall -ArgumentList "/S _?=$WorkDir" -WindowStyle Hidden -PassThru
-        if (-not $uninstaller.WaitForExit(90000) -or $uninstaller.ExitCode -eq 0) {
-            throw 'Uninstaller must refuse to remove an active MCP runtime'
+        if (-not $uninstaller.WaitForExit(120000)) {
+            $uninstaller.Kill()
+            $uninstaller.WaitForExit()
+            $uninstaller.Dispose()
+            throw 'Uninstaller timed out while the MCP fixture was running'
         }
+        $uninstallExit = $uninstaller.ExitCode
         $uninstaller.Dispose()
+        if ($uninstallExit -ne 1) {
+            throw "Uninstaller must refuse to remove an active MCP runtime (expected exit 1, got $uninstallExit)"
+        }
         if (-not (Test-Path -LiteralPath $image) -or $fixture.HasExited) {
             throw 'Blocked uninstall changed running application'
         }
