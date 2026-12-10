@@ -687,6 +687,7 @@ jobs:
           (cd work/appimage-extracted && "$image" --appimage-extract >/dev/null)
           chmod +x work/appimage-extracted/squashfs-root/AppRun
           test -f work/appimage-extracted/squashfs-root/usr/lib/libfribidi.so.0
+          test -f work/appimage-extracted/squashfs-root/usr/lib/libharfbuzz.so.0
           failed=()
           for distro in ubuntu:22.04 debian:12 ubuntu:24.04 fedora:latest; do
             label="${distro//[:\/]/-}"
@@ -696,16 +697,20 @@ jobs:
                 if command -v apt-get >/dev/null; then
                   apt-get update -qq
                   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                    xvfb xauth xdotool imagemagick dbus-x11 fonts-dejavu-core libgl1 libegl1 libnss3 passwd util-linux
+                    xvfb xauth xdotool imagemagick dbus-x11 fonts-dejavu-core \
+                    libgl1 libegl1 libegl-mesa0 libgl1-mesa-dri libnss3 passwd util-linux
                 else
                   dnf install -y xorg-x11-server-Xvfb xorg-x11-xauth xdotool ImageMagick \
-                    dbus-daemon dejavu-sans-fonts mesa-libGL mesa-libEGL nss shadow-utils util-linux
+                    dbus-daemon dejavu-sans-fonts mesa-libGL mesa-libEGL mesa-dri-drivers nss shadow-utils util-linux
                 fi
                 useradd -m -u 1001 verifier
                 mkdir -p "/project/work/verify-$VERIFY_LABEL"
                 chown verifier:verifier "/project/work/verify-$VERIFY_LABEL"
+                appdir=/project/work/appimage-extracted/squashfs-root
+                LD_LIBRARY_PATH="$appdir/usr/lib" ldd "$appdir/usr/bin/codex-plus-plus" \
+                  | tee "/project/work/verify-$VERIFY_LABEL/ldd.txt"
                 runuser -u verifier -- xvfb-run -a dbus-run-session -- bash scripts/tests/linux-gui-smoke.sh \
-                  work/appimage-extracted/squashfs-root/AppRun "/project/work/verify-$VERIFY_LABEL"
+                  "$appdir/AppRun" "/project/work/verify-$VERIFY_LABEL"
               ' || failed+=("$distro")
           done
           if (( ${#failed[@]} )); then
@@ -716,6 +721,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$RELEASE_TAG" dist/release/*.AppImage --clobber --repo "$GITHUB_REPOSITORY"
+      - name: Keep AppImage for debugging if verification fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unverified-linux-appimage
+          path: dist/release/*.AppImage
+          if-no-files-found: ignore
+          retention-days: 3
       - name: Upload Linux verification evidence
         if: always()
         uses: actions/upload-artifact@v4

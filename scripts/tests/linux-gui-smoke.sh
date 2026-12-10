@@ -14,7 +14,15 @@ mkdir -p "$CODEX_PLUS_STATE_DIR"
 touch "$CODEX_PLUS_STATE_DIR/watcher.disabled"
 "$executable" >"$state/application.log" 2>&1 &
 application_pid=$!
-trap 'kill "$application_pid" 2>/dev/null || true; wait "$application_pid" 2>/dev/null || true' EXIT
+cleanup() {
+    local status=$?
+    kill "$application_pid" 2>/dev/null || true
+    wait "$application_pid" 2>/dev/null || true
+    if (( status )); then
+        cat "$state/application.log" >&2
+    fi
+}
+trap cleanup EXIT
 window=""
 for attempt in $(seq 1 60); do
     kill -0 "$application_pid"
@@ -27,6 +35,7 @@ sleep 8
 kill -0 "$application_pid"
 import -window "$window" "$state/window.png"
 colors="$(convert "$state/window.png" -format '%k' info:)"
+echo "GUI screenshot contains $colors colors"
 test "$colors" -gt 50
 if grep -E 'symbol lookup error|version .*(GLIBC|GLIBCXX).*not found|error while loading shared libraries' "$state/application.log"; then exit 1; fi
 cat /etc/os-release
