@@ -161,6 +161,28 @@ EOF
     cp "$REPO_DIR/CHANGELOG.md"   "$stage/share/doc/${PACKAGE_NAME}/"
     cp "$REPO_DIR/LICENSE"        "$stage/share/doc/${PACKAGE_NAME}/"
 
+    # Derive ABI requirements and package names from the actual build system.
+    # Jammy uses non-t64 names; Noble uses t64 names. Never relabel a Noble binary.
+    local shlib_dir="$BUILD_DIR/shlibdeps"
+    mkdir -p "$shlib_dir/debian"
+    cat > "$shlib_dir/debian/control" <<EOF
+Source: ${PACKAGE_NAME}
+Section: misc
+Priority: optional
+Maintainer: laoluonb
+
+Package: ${PACKAGE_NAME}
+Architecture: ${ARCH}
+Description: Codex++ desktop manager
+EOF
+    local dependencies
+    dependencies="$(cd "$shlib_dir" && dpkg-shlibdeps -O -e "$stage/bin/codex-plus-plus")"
+    dependencies="${dependencies#shlibs:Depends=}"
+    if [ -z "$dependencies" ] || [[ "$dependencies" == *$'\n'* ]] || [[ "$dependencies" == shlibs:* ]]; then
+        echo "error: could not resolve runtime dependencies" >&2
+        return 1
+    fi
+
     # ── control 文件 ──
     local installed_size
     installed_size=$(du -sk "$stage" | awk '{print $1}')
@@ -172,7 +194,7 @@ Priority: optional
 Architecture: ${ARCH}
 Maintainer: BigPizzaV3 <1727732@qq.com>
 Installed-Size: ${installed_size}
-Depends: libc6 (>= 2.34), libgcc-s1 (>= 4.2), libstdc++6 (>= 13), libdbus-1-3, libglib2.0-0t64, libgtk-3-0t64, libwebkit2gtk-4.1-0, libsoup-3.0-0, libjavascriptcoregtk-4.1-0, libssl3t64 (>= 3.0.0), libz3-4, libatspi2.0-0t64, libasound2t64
+Depends: ${dependencies}, libayatana-appindicator3-1
 Recommends: codex
 Description: Codex++ configures and launches OpenAI Codex / ChatGPT desktop apps.
  It provides provider switching, protocol conversion, session management and UI enhancements

@@ -2,12 +2,28 @@
 
 ## Supported Linux distributions
 
-The `.deb` package dependencies explicitly target the **64-bit `time_t` (`t64`) transition** packages:
-- `libglib2.0-0t64`
-- `libgtk-3-0t64`
-- `libssl3t64 (>= 3.0.0)`
-- `libatspi2.0-0t64`
-- `libasound2t64`
+Release assets include separate Ubuntu 22.04 and Ubuntu 24.04 DEBs, an Arch
+pacman package, and an x86_64 AppImage. The portable build uses Ubuntu 22.04
+(glibc 2.35) as its minimum baseline. It does not support musl-only systems
+such as stock Alpine, 32-bit systems, or Linux ARM64.
+
+DEB runtime dependencies are derived with `dpkg-shlibdeps` from the actual binary
+and build distribution, including the correct t64 or non-t64 package names.
+
+For Ubuntu 22.04, use `CodexPlusPlus-<version>-linux-ubuntu22.04-amd64.deb`.
+For Ubuntu 24.04, use the existing `CodexPlusPlus-<version>-linux-amd64.deb`.
+Other distributions can use `CodexPlusPlus-<version>-linux-x86_64.AppImage`:
+
+```bash
+chmod +x CodexPlusPlus-*-linux-x86_64.AppImage
+./CodexPlusPlus-<version>-linux-x86_64.AppImage
+# Without FUSE:
+./CodexPlusPlus-<version>-linux-x86_64.AppImage --appimage-extract-and-run
+```
+
+The AppImage bundles WebKitGTK and media libraries using the locked Tauri
+bundler. It still requires a supported glibc system and an active desktop.
+It packages Codex++, not the separately installed Codex application.
 
 ### Verified & Tested Distributions:
 - **Ubuntu 24.04 LTS (Noble Numbat)**: Primary CI verification baseline (`ubuntu-24.04` runner).
@@ -16,9 +32,17 @@ The `.deb` package dependencies explicitly target the **64-bit `time_t` (`t64`) 
 ### Expected Compatible Distributions (预计兼容):
 - **Linux Mint 22**: Compatible derivative based on Ubuntu 24.04.
 
-### Incompatible Legacy Distributions:
-The package is **not compatible with Ubuntu 22.04 LTS (Jammy) or Debian 12 (Bookworm)**:
-their runtime repositories provide legacy non-t64 package names (`libglib2.0-0`, `libgtk-3-0`, `libssl3`, etc.) rather than the `t64` package names required by the debian control dependencies.
+### Portable build verification
+The release workflow installs and starts the Ubuntu 22.04 DEB, then starts
+the extracted AppImage in Debian 12, Ubuntu 24.04, and Fedora containers.
+Each GUI check uses its own X11 session and configuration directory. Logs and
+screenshots are retained as `linux-portable-verification`. These checks do not
+cover every desktop, GPU driver, or distribution version.
+
+To supplement an existing release, dispatch `Release assets` with
+`tag=v<version>` and `platform=linux-portable`. Current packaging tools are
+applied while application sources and lockfiles stay at the requested tag.
+Checksums and update metadata are refreshed after successful verification.
 
 The Linux graphical application requires an active desktop session (X11 or Wayland); WSL2 requires WSLg or an X11 display server.
 
