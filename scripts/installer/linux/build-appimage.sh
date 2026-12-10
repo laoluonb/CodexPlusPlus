@@ -33,7 +33,8 @@ repack="$(mktemp -d "$ROOT/work/appimage-repack.XXXXXX")"
 mkdir "$repack/bundled-display-libs"
 find "$appdir/usr/lib" -maxdepth 1 \( -name 'libwayland*.so*' -o -name 'libxcb*.so*' \) \
     -exec mv -t "$repack/bundled-display-libs" -- {} +
-mksquashfs "$appdir" "$repack/filesystem.squashfs" -noappend -all-root -no-xattrs -comp xz
+# The AppImage runtime accepts zstd or zlib; use zstd for the new filesystem.
+mksquashfs "$appdir" "$repack/filesystem.squashfs" -noappend -all-root -no-xattrs -comp zstd
 offset="$("${images[0]}" --appimage-offset)"
 [[ "$offset" =~ ^[1-9][0-9]*$ ]]
 output="$ROOT/dist/release/CodexPlusPlus-${version}-linux-x86_64.AppImage"
