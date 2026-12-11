@@ -27,6 +27,7 @@ on:
           - macos
           - linux
           - linux-portable
+          - linux-ubuntu22-preview
       publish:
         description: "Release 还是草稿时，附件与更新元数据齐备后公开发布"
         default: false
@@ -618,14 +619,14 @@ jobs:
 
   linux-portable:
     needs: prepare
-    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux' || inputs.platform == 'linux-portable'
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux' || inputs.platform == 'linux-portable' || inputs.platform == 'linux-ubuntu22-preview'
     name: Linux portable (Ubuntu 22.04 baseline, amd64)
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ inputs.platform == 'linux-ubuntu22-preview' && github.workflow_sha || env.RELEASE_TAG }}
 
       # Supplemental packaging of an existing tag uses current packaging tools,
       # while application sources and lockfiles remain exactly at the tag.
@@ -686,13 +687,24 @@ jobs:
           cp "$deb" "dist/release/CodexPlusPlus-${version}-linux-ubuntu22.04-amd64.deb"
           xvfb-run -a dbus-run-session -- bash scripts/tests/linux-gui-smoke.sh \
             /usr/bin/codex-plus-plus "$GITHUB_WORKSPACE/work/verify-ubuntu22"
+      - name: Upload Ubuntu 22.04 preview artifact
+        if: inputs.platform == 'linux-ubuntu22-preview'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu22-deb-preview-${{ github.run_id }}
+          path: dist/release/*-linux-ubuntu22.04-amd64.deb
+          if-no-files-found: error
+          retention-days: 7
       - name: Upload verified Ubuntu 22.04 DEB
+        if: inputs.platform != 'linux-ubuntu22-preview'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$RELEASE_TAG" dist/release/*-linux-ubuntu22.04-amd64.deb --clobber --repo "$GITHUB_REPOSITORY"
       - name: Build portable AppImage
+        if: inputs.platform != 'linux-ubuntu22-preview'
         run: bash scripts/installer/linux/build-appimage.sh
       - name: Verify portable AppImage on other distributions
+        if: inputs.platform != 'linux-ubuntu22-preview'
         run: |
           set -euo pipefail
           image="$(find dist/release -maxdepth 1 -name '*.AppImage' -print -quit)"
@@ -735,6 +747,7 @@ jobs:
             exit 1
           fi
       - name: Upload verified AppImage
+        if: inputs.platform != 'linux-ubuntu22-preview'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$RELEASE_TAG" dist/release/*.AppImage --clobber --repo "$GITHUB_REPOSITORY"
@@ -861,7 +874,7 @@ jobs:
     name: Upload checksums, latest.json and publish
     # 单平台补跑时另一个 job 会跳过；成功或跳过才允许更新元数据。
     # macos-build 也要单独判：它失败时 macos-dmg 只会显示 skipped，光看 macos-dmg 会被当成「没跑这个平台」放行。
-    if: always() && needs.prepare.result == 'success' && (needs.windows-installer.result == 'success' || needs.windows-installer.result == 'skipped') && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') && (needs.macos-dmg.result == 'success' || needs.macos-dmg.result == 'skipped')
+    if: always() && inputs.platform != 'linux-ubuntu22-preview' && needs.prepare.result == 'success' && (needs.windows-installer.result == 'success' || needs.windows-installer.result == 'skipped') && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') && (needs.macos-dmg.result == 'success' || needs.macos-dmg.result == 'skipped')
     runs-on: ubuntu-latest
     needs:
       - prepare
