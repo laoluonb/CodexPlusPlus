@@ -563,6 +563,45 @@ async fn live_install_from_real_github() {
 
 
 #[tokio::test]
+async fn reinstall_rechecks_same_version_files_after_confirmation_preview() {
+    let root = tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/codeload/alice/notes/zip/{SHA_V1}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(package_zip("notes", &manifest("notes", "1.0.0"))))
+        .mount(&server).await;
+    let store = CommunityStore::new(root.path());
+    let manager = manager(root.path());
+    let endpoints = endpoints(&server);
+    let pinned = PinnedPackage {
+        repo: "alice/notes".into(), id: "notes".into(), tag: None, sha: SHA_V1.into(), channel: "curated".into(),
+    };
+    let prepare = || store.prepare_pinned(&endpoints, &manager, &pinned);
+    let first = prepare().await.unwrap();
+    store.install(&manager, first["token"].as_str().unwrap(), false, false).unwrap();
+    let second = prepare().await.unwrap();
+    assert!(second["conflict"].is_null());
+    let file = manager.user_dir().join("notes/main.js");
+    let original = std::fs::read(&file).unwrap();
+    let edited = vec![b' '; original.len()];
+    std::fs::write(&file, &edited).unwrap();
+    assert_eq!(prepare().await.unwrap()["conflict"]["source"], "local");
+    let records = || codex_plus_core::extension_discovery::installed_records(&store, &manager);
+    assert_eq!(records()["notes"].channel, "local");
+    assert_eq!(store.load_state().installs["notes"].channel, "curated");
+    assert!(store.install(&manager, second["token"].as_str().unwrap(), true, false).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), edited);
+    std::fs::write(&file, original).unwrap();
+    assert!(prepare().await.unwrap()["conflict"].is_null());
+    assert_eq!(records()["notes"].channel, "curated");
+    let state_path = root.path().join("extension_community.json");
+    let mut state = store.load_state();
+    state.installs.get_mut("notes").unwrap().package_digest = None;
+    std::fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    assert_eq!(prepare().await.unwrap()["conflict"]["source"], "local");
+}
+
+#[tokio::test]
 async fn curated_packages_install_pinned_and_lock_out_community_replacements() {
     let root = tempdir().unwrap();
     let server = MockServer::start().await;
@@ -639,6 +678,38 @@ async fn community_listing_honours_blocked_and_curated_repos_and_flags_impostors
     assert!(ids(&store.list_filtered(&endpoints, &manager, false, &blocked).await).is_empty());
     let curated = CuratedFilter { curated_repos: vec!["alice/codexpp-word-count".into()], ..CuratedFilter::default() };
     assert!(ids(&store.list_filtered(&endpoints, &manager, false, &curated).await).is_empty());
+}
+
+#[tokio::test]
+async fn recent_publication_overlays_stale_market_entries_only_for_the_same_repo() {
+    let root = tempdir().unwrap();
+    let server = MockServer::start().await;
+    mount_listing(&server, 2).await;
+    let store = CommunityStore::new(root.path());
+    let manager = manager(root.path());
+    let endpoints = endpoints(&server);
+    let first = store.list(&endpoints, &manager, false).await;
+    let at = first["fetchedAt"].as_u64().unwrap();
+    let publish = |repo: &str, version: &str, time: u64| {
+        std::fs::write(root.path().join("extension_publish.json"), json!({
+            "word-count": {"repo":repo, "version":version, "publishedAt":time, "name":"New",
+                "preview":"", "screenshots":["https://raw.githubusercontent.com/alice/codexpp-word-count/v1.2.0/demo.png"]}
+        }).to_string()).unwrap();
+    };
+    let repo = "Alice/codexpp-word-count";
+    for (source, version, time) in [("bob/fork", "2.0.0", at), (repo, "1.0.0", at), (repo, "2.0.0", at - 601)] {
+        publish(source, version, time);
+        assert_eq!(store.list(&endpoints, &manager, false).await["entries"], first["entries"]);
+    }
+    publish(repo, "1.2.0", at);
+    for force in [false, true] {
+        let list = store.list(&endpoints, &manager, force).await;
+        let item = &list["entries"][0];
+        assert_eq!(item["version"], "1.2.0");
+        assert_eq!(item["name"], "New");
+        assert_eq!(item["preview"], item["screenshots"][0]);
+        assert!(item["installed"].is_null());
+    }
 }
 
 #[test]
