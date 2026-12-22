@@ -454,6 +454,7 @@ pub fn run() {
             extension_publish_commands::extension_publish_request,
             extension_curation_commands::extension_curation_request,
             extension_creator_commands::extension_creator_request,
+            extension_creator_commands::import_local_extension,
             deepseek_tools_commands::deepseek_tools_request,
             image_mcp_commands::image_mcp_request,
             commands::backend_version,

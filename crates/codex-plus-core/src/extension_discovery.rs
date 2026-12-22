@@ -1601,6 +1601,35 @@ async fn download(
 /// 把压缩包解到 `dest`。包根目录可以是压缩包根，也可以是唯一的顶层目录（codeload 的格式）。
 /// 拒绝软链、越界路径、超过数量或体积上限的包，以及清单 id 与预期不符的包。
 pub fn extract_package(bytes: &[u8], expected_id: &str, dest: &Path) -> anyhow::Result<()> {
+    let id = unpack_extension(bytes, dest)?;
+    if id != expected_id {
+        bail!("这个版本的清单 id 是 {id}，与列表里的 {expected_id} 不一致，已拒绝安装");
+    }
+    Ok(())
+}
+
+/// The caller owns a fresh, private staging directory on the user directory's volume.
+pub fn import_zip_disabled(manager: &UserScriptManager, bytes: &[u8], staging: &Path) -> anyhow::Result<String> {
+    let unpacked = staging.join("unpacked");
+    std::fs::create_dir(&unpacked)?;
+    let id = unpack_extension(bytes, &unpacked)?;
+    validate_extension_id(&id)?;
+    let user = staging.join("user");
+    std::fs::create_dir(&user)?;
+    let staged = user.join(&id);
+    std::fs::rename(unpacked, &staged)?;
+    validate_staged(staging, &id)?;
+    let target = manager.user_dir().join(&id);
+    let key = extension_package_key(&id);
+    if target.try_exists()? || target.is_symlink() {
+        bail!("拓展 {id} 已存在，未覆盖原文件");
+    }
+    manager.set_script_enabled(&key, false)?;
+    std::fs::rename(staged, target)?;
+    Ok(id)
+}
+
+fn unpack_extension(bytes: &[u8], dest: &Path) -> anyhow::Result<String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).context("压缩包无法解析")?;
     let mut names = Vec::with_capacity(archive.len());
     for index in 0..archive.len() {
@@ -1645,7 +1674,12 @@ pub fn extract_package(bytes: &[u8], expected_id: &str, dest: &Path) -> anyhow::
         if files > PACKAGE_MAX_FILES {
             bail!("拓展包超过 {PACKAGE_MAX_FILES} 个文件");
         }
+        if relative.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
+            || relative.to_string_lossy().contains(':') {
+            bail!("拓展包包含不支持的路径");
+        }
         let target = dest.join(relative);
+        if target.try_exists()? { bail!("拓展包包含重复文件"); }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1659,11 +1693,7 @@ pub fn extract_package(bytes: &[u8], expected_id: &str, dest: &Path) -> anyhow::
     }
     let raw: Value = serde_json::from_slice(&std::fs::read(dest.join(EXTENSION_MANIFEST_FILE))?)
         .with_context(|| format!("{EXTENSION_MANIFEST_FILE} 不是合法的 JSON"))?;
-    let id = raw.get("id").and_then(Value::as_str).unwrap_or("");
-    if id != expected_id {
-        bail!("这个版本的清单 id 是 {id}，与列表里的 {expected_id} 不一致，已拒绝安装");
-    }
-    Ok(())
+    Ok(raw.get("id").and_then(Value::as_str).unwrap_or("").to_owned())
 }
 
 /// 用拓展加载器校验暂存的包（`staging/user/<id>/`），返回它的清单。

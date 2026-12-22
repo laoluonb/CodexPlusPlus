@@ -1736,7 +1736,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                 // AUMID 激活无法携带环境变量，直接走包上下文 wrapper 以确保环境变量生效。
                 #[cfg(windows)]
                 if !launch_extra_env.is_empty() {
-                    if _settings.chatgpt_compat_enabled {
+                    if settings.chatgpt_compat_enabled {
                         let env_keys: Vec<&str> =
                             launch_extra_env.iter().map(|(k, _)| *k).collect();
                         let has_spki_arg = crate::packaged_launch::expected_compat_spki_arg(
@@ -1957,7 +1957,7 @@ impl LaunchHooks for DefaultLaunchHooks {
             if let Some(index) = command.iter().position(|part| part == "--args") {
                 command.splice(index..index, env_args);
             }
-            if _settings.chatgpt_compat_enabled {
+            if settings.chatgpt_compat_enabled {
                 let env_keys: Vec<&str> = launch_extra_env.iter().map(|(k, _)| *k).collect();
                 let _ = crate::diagnostic_log::append_diagnostic_log(
                     "launcher.chatgpt_compat_launch_attached",
