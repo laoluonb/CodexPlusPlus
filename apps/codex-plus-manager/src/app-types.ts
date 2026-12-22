@@ -201,6 +201,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   codexAppDreamSkinInstalled?: boolean;
   codexAppDreamSkinEnabled: boolean;
   codexAppDreamSkinPaused: boolean;
+  codexAppDreamSkinBuiltinHidden?: boolean;
   codexAppDreamSkinTheme: string;
   codexAppDreamSkinThemeConfig: DreamSkinThemeConfig;
   codexAppDreamSkinImagePath: string;
@@ -211,6 +212,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   weixinConnectAccountId: string;
   weixinConnectAllowFrom: string;
   weixinConnectAllowOutboundAttachments: boolean;
+  weixinConnectOutboundScope: "workspace" | "all";
   weixinConnectRouteTag: string;
   weixinConnectWorkDir: string;
   weixinConnectModel: string;

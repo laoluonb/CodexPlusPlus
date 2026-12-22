@@ -1373,7 +1373,6 @@ export const EN_PLAIN: Record<string, string> = {
   "手动停止": "Stopped by user",
   "下载中…": "Downloading…",
   "就绪": "Ready",
-  "先填允许的微信用户 ID（不能是 *）并选好工作目录，才能打开": "Fill in allowed WeChat user IDs (not *) and pick a working directory first",
   "直连第三方中转站时，Clash Verge Rev 的 TUN 模式、系统代理环境变量和 ~/.codex/.env 都可能让请求走错地方。": "When connecting directly to a third-party relay, Clash Verge Rev TUN mode, system proxy variables and ~/.codex/.env can all send requests the wrong way.",
   "推荐用共享供应商：本身就按模型分发，所有 Agent 都能用。只想给 Codex 直连用，在这里建。": "Shared providers are recommended: they already route by model for every agent. To use it only with Codex direct, create it here.",
   "推荐用本地服务「路由」里的模型组：所有 Agent 都能用。只想给 Codex 直连用，在这里建。": "Model groups under the local service's Routing are recommended: every agent can use them. To use it only with Codex direct, create it here.",
@@ -2734,7 +2733,7 @@ export const EN_PLAIN: Record<string, string> = {
   "加加需要先打开远程控制；没开时消息先按直连处理": "Jiajia needs Remote control turned on; until then messages go directly to Codex",
   "没单独选过的联系人用这个模式；在微信里发 /加加 或 /直连 可单独切换": "Used by contacts who haven't picked a mode; send /加加 or /直连 in WeChat to switch",
   "推送到微信": "Push to WeChat",
-  "没在对话时，加加的审批卡片和提醒也发到微信；回复数字即可审批": "Send Jiajia's approval cards and alerts to WeChat even when you're not chatting; reply with a number to approve",
+  "加加会主动推送审批卡片和提醒。专注期间仅同步当前会话，退出后恢复推送。": "Jiajia sends approval cards and alerts. Only the current conversation syncs during focus. Alerts resume when you exit focus.",
   "工作目录": "Working directory",
   "选择工作目录": "Choose working directory",
   "选择微信连接工作目录": "Choose WeChat connection working directory",
@@ -5722,8 +5721,14 @@ export const EN_PLAIN: Record<string, string> = {
   "当前值": "Current value",
   "推理强度": "Reasoning effort",
   "刷新模型目录": "Refresh model catalog",
-  "允许向指定微信用户回传工作区文件": "Allow sending workspace files back to specified WeChat users",
-  "工作区附件回传": "Workspace attachment replies",
+  "AI 附件回传": "AI attachment replies",
+  "需指定微信用户 ID（不能是 *）。仅工作目录模式还需选择目录。": "Specify WeChat user IDs (not *). Working directory mode also requires a folder.",
+  "允许从微信请求 AI 发送文件。电脑端主动添加的附件始终随会话同步。": "Let WeChat users request files from the AI. Files you attach on desktop always sync with the conversation.",
+  "回传范围": "File access for replies",
+  "所有文件": "All files",
+  "仅工作目录": "Working directory only",
+  "允许 AI 向指定微信用户发送本机各目录的文件，敏感文件除外。": "The AI can send files from any local folder to specified WeChat users, except sensitive files.",
+  "AI 只能回传微信连接工作目录内的文件。": "The AI can only send files from the WeChat working directory.",
   "新会话项目": "Project for new sessions",
   "重置联系人会话": "Reset contact session",
   "当前项目已不在项目列表中，请重新选择。": "Current project is no longer in the list. Please choose another.",
@@ -5860,6 +5865,10 @@ export const EN_PLAIN: Record<string, string> = {
   "任务已拒绝，未启动。": "Task rejected; not started.",
   "角色": "Role",
   "模型组快照": "Model group snapshot",
+  "按供应商顺序同步": "Sync to provider order",
+  "已单独调整成员顺序，不会自动跟随共享供应商顺序": "Member order was customized and will not follow the shared provider order automatically",
+  "清空所有自动组的自定义成员顺序，恢复按共享供应商顺序排列": "Clear custom member order on all auto groups to follow the shared provider order",
+  "重启 Codex 失败": "Failed to restart Codex",
 };
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
@@ -6859,6 +6868,9 @@ export const EN_TEMPLATE: Record<string, string> = {
   "OpenTelemetry (OTLP) 导出": "OpenTelemetry (OTLP) export",
   "累计等待上限 {0} 秒": "Cumulative wait cap: {0}s",
   "上游返回所选状态码或在流里报过载时，由 Codex++ 在本地退避后重发当前这个模型；次数用尽或累计等待达到 {0} 秒后把错误交给 Agent。": "When the upstream returns a selected status code or reports overload in the stream, Codex++ backs off and retries the current model locally. The error is returned to the agent when attempts run out or cumulative wait reaches {0}s.",
+  "将清空 {0} 个自动组的自定义成员顺序，恢复按共享供应商顺序排列。权重、路由方式、会话固定等设置会保留，之后调整供应商顺序或新增供应商时也会继续自动跟随。": "This will clear the custom member order for {0} auto group(s) so they follow the shared provider order. Weights, routing mode, session stickiness, and other settings will be kept, and future provider order changes or newly added providers will be followed automatically.",
+  "将清空 {0} 个自动组的自定义成员顺序（含 {1} 条当前未显示的模型记录），恢复按共享供应商顺序排列。权重、路由方式、会话固定等设置会保留，之后调整供应商顺序或新增供应商时也会继续自动跟随。": "This will clear the custom member order for {0} auto group(s) (including {1} currently hidden model record(s)) so they follow the shared provider order. Weights, routing mode, session stickiness, and other settings will be kept, and future provider order changes or newly added providers will be followed automatically.",
+  "将清空 {0} 条当前未显示的自动组自定义成员顺序记录，恢复按共享供应商顺序排列。权重、路由方式、会话固定等设置会保留，之后调整供应商顺序或新增供应商时也会继续自动跟随。": "This will clear {0} currently hidden auto-group custom member order record(s) so they follow the shared provider order. Weights, routing mode, session stickiness, and other settings will be kept, and future provider order changes or newly added providers will be followed automatically.",
 };
 
 // Backend (Rust) messages returned via result.message. These are translated
@@ -7328,6 +7340,8 @@ export const EN_BACKEND: Record<string, string> = {
   "没有进行中的验证。": "No verification is running.",
   "没有可验证的档位。": "No levels to verify.",
   "上游返回了成功状态，但没有任何内容": "The upstream returned success but no content",
+  "自动组顺序已按共享供应商同步。": "Auto group order synced to shared providers.",
+  "同步自动组顺序失败": "Failed to sync auto group order",
 };
 
 // 后端接在别的消息后面的提示（如切换供应商后「Codex 登录身份已退回不登录」）：

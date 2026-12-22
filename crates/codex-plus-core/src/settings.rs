@@ -1830,6 +1830,9 @@ pub struct BackendSettings {
     pub codex_app_dream_skin_enabled: bool,
     #[serde(rename = "codexAppDreamSkinPaused", default)]
     pub codex_app_dream_skin_paused: bool,
+    /// 用户删除或就地替换内置默认主题后隐藏它，可在皮肤页「恢复内置主题」找回（#3888）。
+    #[serde(rename = "codexAppDreamSkinBuiltinHidden", default)]
+    pub codex_app_dream_skin_builtin_hidden: bool,
     #[serde(
         rename = "codexAppDreamSkinTheme",
         default = "default_dream_skin_theme",
@@ -1902,6 +1905,8 @@ pub struct BackendSettings {
     pub weixin_connect_allow_from: String,
     #[serde(rename = "weixinConnectAllowOutboundAttachments", default)]
     pub weixin_connect_allow_outbound_attachments: bool,
+    #[serde(rename = "weixinConnectOutboundScope", default)]
+    pub weixin_connect_outbound_scope: crate::connect::outbound::OutboundScope,
     #[serde(rename = "weixinConnectRouteTag", default)]
     pub weixin_connect_route_tag: String,
     #[serde(rename = "weixinConnectWorkDir", default)]
@@ -2167,6 +2172,7 @@ impl Default for BackendSettings {
             codex_app_dream_skin_installed: None,
             codex_app_dream_skin_enabled: false,
             codex_app_dream_skin_paused: false,
+            codex_app_dream_skin_builtin_hidden: false,
             codex_app_dream_skin_theme: default_dream_skin_theme(),
             codex_app_dream_skin_theme_config: DreamSkinThemeConfig::default(),
             codex_app_dream_skin_image_path: String::new(),
@@ -2183,6 +2189,7 @@ impl Default for BackendSettings {
             weixin_connect_account_id: String::new(),
             weixin_connect_allow_from: String::new(),
             weixin_connect_allow_outbound_attachments: false,
+            weixin_connect_outbound_scope: Default::default(),
             weixin_connect_route_tag: String::new(),
             weixin_connect_work_dir: String::new(),
             weixin_connect_model: String::new(),
@@ -3852,6 +3859,7 @@ fn update_weixin_outbound_revision(next: &mut Map<String, Value>, previous: &Map
     let changed = [
         "weixinConnectEnabled",
         "weixinConnectAllowOutboundAttachments",
+        "weixinConnectOutboundScope",
         "weixinConnectAllowFrom",
         "weixinConnectWorkDir",
         "weixinConnectAccountId",
@@ -3861,6 +3869,7 @@ fn update_weixin_outbound_revision(next: &mut Map<String, Value>, previous: &Map
     ].into_iter().any(|key| {
         let default = match key {
             "weixinConnectEnabled" | "weixinConnectAllowOutboundAttachments" => Value::Bool(false),
+            "weixinConnectOutboundScope" => Value::String("workspace".into()),
             "weixinConnectBaseUrl" => Value::String(crate::connect::DEFAULT_WEIXIN_BASE_URL.to_string()),
             _ => Value::String(String::new()),
         };
@@ -4444,6 +4453,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         target.insert("codexAppDreamSkinInstalled".into(), Value::Bool(true));
     }
     merge_bool_setting(target, source, "codexAppDreamSkinPaused");
+    merge_bool_setting(target, source, "codexAppDreamSkinBuiltinHidden");
     if let Some(value) = source.get("codexAppDreamSkinTheme").and_then(Value::as_str) {
         target.insert(
             "codexAppDreamSkinTheme".to_string(),
@@ -4502,6 +4512,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "weixinConnectEnabled");
     merge_bool_setting(target, source, "weixinConnectAllowOutboundAttachments");
     for key in [
+        "weixinConnectOutboundScope",
         "weixinConnectBaseUrl",
         "weixinConnectToken",
         "weixinConnectAccountId",
