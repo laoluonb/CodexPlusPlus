@@ -1,3 +1,4 @@
+import { confirmEnableBodyCapture } from "./request-capture-confirm";
 /** 本地网关：让 Claude Code、Grok 经 Codex++ 使用统一的共享供应商，支持多 Key 轮换与模型组。 */
 import { memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -6,22 +7,25 @@ import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalList
 import { CSS as DndCSS } from "@dnd-kit/utilities";
 import { invoke } from "@tauri-apps/api/core";
 import { appConfirm } from "./app-dialog";
-import { AlertTriangle, Asterisk, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, GripVertical, ListChecks, Plus, RefreshCw, Search, Shuffle, Waypoints, X } from "lucide-react";
+import { AlertTriangle, Asterisk, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, GripVertical, ListChecks, Plus, RefreshCw, Search, Shuffle, Waypoints, X, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { DynamicRoutingPanel } from "./DynamicRoutingPanel";
+import { GatewayExtrasPanel } from "./GatewayExtrasPanel";
 import { t, tf } from "./i18n";
 import {
   glanceAgents,
+  codexWebsocketPresentation,
+  orderGatewayAgents,
   appendGroupMembers,
   batchMemberRows,
-  bindingFromDraft,
   canReorderGroupMembers,
-  draftFromBinding,
   orderGroupMembers,
   type BatchMemberRow,
   formatElapsed,
   groupMemberDropOrder,
   groupMemberKeys,
+  groupShareConflict,
   groupModeDescription,
   groupModeLabel,
   GROUP_MODEL_PREFIX,
@@ -50,6 +54,9 @@ import {
   MIN_GATEWAY_PORT,
   parseGatewayPort,
   shortProviderName,
+  payloadForAgent,
+  payloadForGroupEditor,
+  type AgentGroupsView,
 } from "./gateway-model";
 import { AgentsView, Floating, ModelList, type CodexRunControls } from "./GatewayAgents";
 import { AppSelect } from "./AppSelect";
@@ -83,6 +90,7 @@ export function GatewayPage({
   extraSettings,
   extraSections,
   onOpenCodexProviderSettings,
+  onOpenImageSettings,
   onManageProviders,
   codexRun,
 }: {
@@ -94,6 +102,7 @@ export function GatewayPage({
   /** 「本地服务选项」下面另起的分节：主窗口传进来的「请求避震」。 */
   extraSections?: ReactNode;
   onOpenCodexProviderSettings?: (addDirectProvider?: boolean) => void;
+  onOpenImageSettings?: () => void;
   /** 从「Agent 接入」挑供应商的弹窗跳去对应 Agent 的供应商页。 */
   onManageProviders?: (agent?: string) => void;
   /** Codex 行的启动 / 停止：主窗口传进来才显示，不传就只留模型选择与接入开关。 */
@@ -105,8 +114,8 @@ export function GatewayPage({
   // 切换页签时已有数据，不锁按钮：只有命令执行时才占 busy。
   const [busy, setBusy] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  // 路由页的视图切换收进顶栏操作区，不再在主页签下面再套第二排页签。
-  const [routingView, setRoutingView] = useState<"settings" | "requests">("settings");
+  // 三种路由视图放在对应的主标签下，避免与全局操作混在一起。
+  const [routingView, setRoutingView] = useState<"settings" | "dynamic" | "requests">("settings");
 
   // 命令的结果当作保存推给所有在用的组件（侧栏状态卡、总览），不等下次轮询。
   const run: Run = makeRun(setBusy, publishGatewayPayload, notify);
@@ -114,7 +123,7 @@ export function GatewayPage({
   const refresh = async () => {
     setRefreshing(true);
     try {
-      const result = await refreshGateway();
+      const result = await refreshGateway(true);
       if (result.status !== "ok") await notify(t("读取失败"), result.message, "failed");
       else await notify(t("已刷新"), result.message, "ok");
     } catch (error) {
@@ -135,7 +144,7 @@ export function GatewayPage({
   const loadFailed = !payload && error !== null && tab !== "usage";
 
   // 模型下拉里「我的组」旁的「管理」→ 路由页。
-  const nav = { openModelGroups: () => onTabChange("routing") };
+  const nav = { openModelGroups: () => { setRoutingView("settings"); onTabChange("routing"); }, openImageSettings: onOpenImageSettings };
 
   const refreshButton = (
     <button aria-label={t("刷新")} className="gw-icon-button" disabled={busy !== null || refreshing} onClick={() => void refresh()} title={t("刷新")} type="button">
@@ -144,24 +153,23 @@ export function GatewayPage({
   );
 
   const routingModeSwitch = tab === "routing" ? (
-    <div aria-label={t("路由")} className="mg-segmented gw-routing-view-switch" role="group">
+    <div aria-label={t("路由视图")} className="mg-segmented gw-routing-view-switch" role="group">
       <button aria-pressed={routingView === "settings"} data-active={routingView === "settings"} onClick={() => setRoutingView("settings")} type="button">{t("模型组")}</button>
-      <button aria-pressed={routingView === "requests"} data-active={routingView === "requests"} onClick={() => setRoutingView("requests")} type="button">{t("请求路由")}</button>
+      <button aria-pressed={routingView === "dynamic"} data-active={routingView === "dynamic"} onClick={() => setRoutingView("dynamic")} type="button">{t("动态路由")}</button>
+      <button aria-pressed={routingView === "requests"} data-active={routingView === "requests"} onClick={() => setRoutingView("requests")} type="button">{t("路由记录")}</button>
     </div>
   ) : null;
 
   const startLocalService = () => {
-    const target = payload?.agents.find((agent) => agent.enabled);
-    if (!target) return;
-    const binding = payload?.gateway.bindings[target.agent] ?? bindingFromDraft(draftFromBinding(undefined), undefined);
-    void run("start-helper", "save_gateway_binding", { agent: target.agent, binding, reconnect: true }, t("启动本地服务"));
+    void run("start-helper", "start_configured_helper", {}, t("启动本地服务"));
   };
 
   return (
     <div className="mg-page gateway-page">
-      <TopbarActions>{tab === "usage" ? null : <>{routingModeSwitch}{refreshButton}</>}</TopbarActions>
+      <TopbarActions>{tab === "usage" ? null : refreshButton}</TopbarActions>
       <GatewayNavContext.Provider value={nav}>
       <div className="mg-content gw-content">
+        {routingModeSwitch}
         {payload && !payload.helperRunning && payload.agents.some((agent) => agent.enabled) ? (
           <div className="gw-alert" role="alert">
             <AlertTriangle className="h-4 w-4" />
@@ -181,15 +189,15 @@ export function GatewayPage({
         {tab === "agents" && !loadFailed ? (
           <>
             <AgentsView busy={busy} codexRun={codexRun} notify={notify} onManage={(agent) => (onManageProviders ? onManageProviders(agent) : onTabChange("agents"))} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
-            <GatewayView busy={busy} extraSettings={extraSettings} notify={notify} payload={payload} run={run} />
+            <GatewayView busy={busy} extraSettings={extraSettings} notify={notify} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
             {payload ? extraSections : null}
           </>
         ) : null}
-        {tab === "routing" && !loadFailed ? <RoutingView busy={busy} onManageProviders={onManageProviders ? () => onManageProviders() : undefined} payload={payload} run={run} view={routingView} /> : null}
+        {tab === "routing" && !loadFailed ? <RoutingView busy={busy} notify={notify} onManageProviders={onManageProviders ? () => onManageProviders() : undefined} payload={payload} run={run} view={routingView} /> : null}
         {tab === "usage" ? <UsageView busy={busy} notify={notify} payload={payload} run={run} /> : null}
         {tab === "gateway" && !loadFailed ? (
           <>
-            <GatewayView busy={busy} defaultAdvancedOpen extraSettings={extraSettings} notify={notify} payload={payload} run={run} />
+            <GatewayView busy={busy} defaultAdvancedOpen extraSettings={extraSettings} notify={notify} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
             {payload ? extraSections : null}
           </>
         ) : null}
@@ -203,25 +211,71 @@ export function GatewayPage({
 
 /** 卡片上路由方式的选项（顺序与组编辑器一致）。 */
 const MODE_OPTIONS: GroupMode[] = ["inOrder", "rotate", "weighted", "usage", "fast", "manual"];
-const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "off"];
+const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "sessionPersistent", "off"];
 type GroupSettingsPatch = Partial<Pick<GatewayGroupEntry, "mode" | "sticky" | "hideMembers" | "pick">>;
+type AutoGroupSettingsPatch = GroupSettingsPatch & { memberWeights?: Record<string, number> };
 
-/** 路由页：你建的组和自动组，每张卡片上直接改路由方式、会话固定、隐藏成员，手动模式下点成员锁定。 */
-function RoutingView({ payload, busy, run, view, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; view: "settings" | "requests"; onManageProviders?: () => void }) {
+/** 路由页：你建的组、动态路由规则和自动组。 */
+function RoutingView({ payload, busy, run, view, notify, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; view: "settings" | "dynamic" | "requests"; notify: Notify; onManageProviders?: () => void }) {
+  const dynamicModels = useMemo(() => {
+    const items: Array<{ value: string; label: string }> = [];
+    const seen = new Set<string>();
+    for (const group of payload?.groups ?? []) {
+      const value = `${GROUP_MODEL_PREFIX}${group.id}`;
+      if (!seen.has(value)) {
+        seen.add(value);
+        items.push({ value, label: `${t("模型组")} · ${group.name} (${value})` });
+      }
+    }
+    for (const provider of payload?.pool ?? []) {
+      for (const model of provider.models) {
+        const qualified = `${provider.id}/${model}`;
+        if (!seen.has(qualified)) {
+          seen.add(qualified);
+          items.push({ value: qualified, label: `${provider.name} / ${model}` });
+        }
+      }
+    }
+    return items;
+  }, [payload?.groups, payload?.pool]);
+  const dynamicAgents = useMemo(
+    () => orderGatewayAgents(payload?.agents ?? []).map((a) => ({ id: a.agent, label: a.name })),
+    [payload],
+  );
+  if (view === "dynamic") {
+    return (
+      <DynamicRoutingPanel
+        agents={dynamicAgents}
+        availableModels={dynamicModels}
+        notify={(msg) => void notify(t("动态路由"), msg, "ok")}
+        onSaved={() => void refreshGateway()}
+      />
+    );
+  }
   return view === "settings" ? <RoutingSettings busy={busy} onManageProviders={onManageProviders} payload={payload} run={run} /> : <RecentRouteFeed payload={payload} />;
 }
 
 function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; onManageProviders?: () => void }) {
   const [editing, setEditing] = useState<GatewayGroupEntry | "new" | null>(null);
-  // 搜索词和自动组的展开状态在切换页签后保留。
+  // 搜索词、选中的 Agent 和自动组的展开状态在切换页签后保留。
   const [query, setQuery] = useGatewayViewState("routing.query", "");
+  // 路由组按 Agent 各自一份（#2972）：已接入的 Agent 排在前面，默认选第一个。旧版后端没有 agentGroups 时不分 Agent。
+  const [agentPick, setAgentPick] = useGatewayViewState("routing.agent", "");
+  const agentViews = orderGatewayAgents(payload?.agentGroups ?? []);
+  const current = agentViews.find((view) => view.agent === agentPick) ?? agentViews[0] ?? null;
+  const agent = current?.agent;
+  const unavailable = current?.unavailable ?? NO_UNAVAILABLE;
+  const ownGroups = current?.groups ?? payload?.groups ?? [];
+  const agentName = (id: string) => agentViews.find((view) => view.agent === id)?.name ?? id;
   const autoOn = payload?.gateway.autoModels !== false;
   const needle = query.trim().toLowerCase();
   const hit = (group: GatewayGroupEntry) =>
     !needle || group.name.toLowerCase().includes(needle) || group.members.some((member) => member.model.toLowerCase().includes(needle));
-  const mine = (payload?.groups ?? []).filter(hit);
+  const mine = ownGroups.filter(hit);
   const autos = (payload?.autoGroups ?? []).filter(hit);
-  const hasAnyGroups = (payload?.groups?.length ?? 0) + (payload?.autoGroups?.length ?? 0) > 0;
+  const hasAnyGroups = ownGroups.length + (payload?.autoGroups?.length ?? 0) > 0;
+  // 编辑器的成员候选只来自这个 Agent 已接入、已打开的供应商。
+  const editorPayload = useMemo(() => (agent ? payloadForGroupEditor(payload, agent) : payload), [payload, agent]);
   // 自动组默认折叠，避免未自建组时铺满整屏；用户手动展开或搜索时再显示。
   const [autosOpen, setAutosOpen] = useGatewayViewState<boolean | null>("routing.autosOpen", null);
   const autosShown = autosOpen ?? Boolean(needle);
@@ -233,30 +287,41 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
   }, []);
   // 成员的供应商、显示名、状态、耗时每份数据只算一次（打字搜索、展开折叠不重算），卡片按它判断要不要重渲染。
   const views = useMemo(
-    () => memberViews(payload, [...(payload?.groups ?? []), ...(payload?.autoGroups ?? [])]),
+    () => memberViews(agent ? payloadForAgent(payload, agent) : payload, [...ownGroups, ...(payload?.autoGroups ?? [])]),
     // minute 只用来触发重算。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [payload, minute],
+    [payload, agent, ownGroups, minute],
   );
 
   const saveMine = (id: string, patch: GroupSettingsPatch) => {
     void run(`group:${id}`, "save_gateway_group_settings", {
       settings: { id, ...patch },
+      agent,
     }, t("保存组"), true);
   };
-  const saveAuto = (group: AutoGroupEntry, patch: GroupSettingsPatch) => {
-    void run(`auto:${group.id}`, "save_gateway_auto_group_settings", {
+  const saveAuto = (group: AutoGroupEntry, patch: AutoGroupSettingsPatch) =>
+    run(`auto:${group.id}`, "save_gateway_auto_group_settings", {
       model: group.name,
       settings: patch,
     }, t("保存自动组"), true);
-  };
   const remove = async (group: GatewayGroupEntry) => {
-    const ok = await appConfirm(tf("删除组「{0}」？引用它的其它组会去掉这个成员。", [group.name]), { title: t("删除组"), confirmText: t("删除"), danger: true });
-    if (ok) await run(`group:${group.id}`, "delete_gateway_group", { id: group.id }, t("删除组"));
+    const message = group.sharedWith?.length
+      ? tf("删除共享组「{0}」？{1} 也将失去这个组，引用它的模型可能不可用。", [group.name, group.sharedWith.map(agentName).join(", ")])
+      : tf("删除组「{0}」？引用它的其它组会去掉这个成员。", [group.name]);
+    const ok = await appConfirm(message, { title: t("删除组"), confirmText: t("删除"), danger: true });
+    if (ok) await run(`group:${group.id}`, "delete_gateway_group", { id: group.id, agent }, t("删除组"));
   };
 
   return (
     <>
+      {agentViews.length ? (
+        <RoutingAgentSwitch current={current} onChange={setAgentPick} views={agentViews} />
+      ) : null}
+      {current && !current.customized && payload?.groups.length ? (
+        <p className="gw-muted gw-routing-shared-hint">
+          {tf("{0} 首次修改时会复制旧版共用组。其他 Agent 共享来的组仍跟随源组更新。", [current.name])}
+        </p>
+      ) : null}
       {/* 一行紧凑工具条：有组或正在搜索时显示搜索框；自动建组开关归位到「自动组」标题行右侧。 */}
       <div className="gw-models-toolbar cx-routing-toolbar">
         {hasAnyGroups || query ? (
@@ -292,19 +357,29 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
           )}
         </div>
       ) : null}
-      {mine.map((group) => (
-        <GroupCard
-          busy={busy}
-          group={group}
-          key={group.id}
-          onChange={(patch) => saveMine(group.id, patch)}
-          onDelete={() => void remove(group)}
-          onEdit={() => setEditing(group)}
-          onReorder={(models) => run(`group:${group.id}`, "reorder_gateway_group_members", { id: group.id, models }, t("调整顺序"), true)}
-          onToggleEnabled={() => void run(`group:${group.id}`, "set_gateway_group_enabled", { id: group.id, enabled: Boolean(group.disabled) }, t("保存组"), true)}
-          views={views}
-        />
-      ))}
+      {mine.map((group) => {
+        const source = current?.sharedFrom?.[group.id];
+        const received = typeof source === "string";
+        return (
+          <GroupCard
+            busy={busy}
+            group={group}
+            key={`${agent}:${source}:${group.id}`}
+            source={received ? agentName(source) : undefined}
+            sharedWith={group.sharedWith?.map(agentName).join(", ")}
+            onChange={(patch) => saveMine(group.id, patch)}
+            onDelete={() => void remove(group)}
+            onEdit={() => {
+              if (received) setAgentPick(source);
+              setEditing(group);
+            }}
+            onReorder={(models) => run(`group:${group.id}`, "reorder_gateway_group_members", { id: group.id, models, agent }, t("调整顺序"), true)}
+            onToggleEnabled={() => void run(`group:${group.id}`, "set_gateway_group_enabled", { id: group.id, enabled: Boolean(group.disabled), agent }, t("保存组"), true)}
+            unavailable={unavailable}
+            views={views}
+          />
+        );
+      })}
 
       {payload ? (
         <SectionLabel
@@ -347,10 +422,11 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
             busy={busy}
             group={group}
             key={group.id}
-            onChange={(patch) => saveAuto(group, patch)}
+            onChange={(patch) => void saveAuto(group, patch)}
             onReorder={(models) => run(`auto:${group.id}`, "reorder_gateway_auto_group_members", { model: group.name, models }, t("调整顺序"), true)}
-            onToggleEnabled={() => void run(`auto:${group.id}`, "set_gateway_auto_group_enabled", { model: group.name, enabled: group.hidden }, t("保存自动组"), true)}
             onReset={group.customized ? () => void run(`auto:${group.id}`, "save_gateway_auto_group", { model: group.name, settings: {} }, t("恢复默认"), true) : undefined}
+            onToggleEnabled={() => void run(`auto:${group.id}`, "set_gateway_auto_group_enabled", { model: group.name, enabled: group.hidden }, t("保存自动组"), true)}
+            onWeightChange={(model, weight) => saveAuto(group, { memberWeights: { [model]: weight } })}
             views={views}
           />
         ))
@@ -359,6 +435,8 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
 
       {editing ? (
         <GroupEditor
+          owner={current}
+          agentViews={agentViews}
           busy={busy}
           group={editing === "new" ? null : editing}
           onCancel={() => setEditing(null)}
@@ -367,12 +445,53 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
             // 编辑器不管「隐藏成员」和手动选中的成员：沿用卡片上已有的。
             const previous = editing === "new" ? null : editing;
             const group = { ...input, hideMembers: previous?.hideMembers ?? false, pick: previous?.pick ?? "" };
-            if (await run("group:save", "save_gateway_group", { group }, t("保存组"))) setEditing(null);
+            if (await run("group:save", "save_gateway_group", { group, agent }, t("保存组"))) setEditing(null);
           }}
-          payload={payload}
+          payload={editorPayload}
+          unavailable={unavailable}
         />
       ) : null}
     </>
+  );
+}
+
+const NO_UNAVAILABLE: Record<string, string> = {};
+
+/**
+ * 路由页顶部切换 Agent（#2972）：已接入的 Agent 是一排胶囊页签，其余收进「其它 Agent」下拉，保持界面整洁。
+ * 选了没接入的 Agent 时，它也临时出现在页签里。
+ */
+function RoutingAgentSwitch({ views, current, onChange }: { views: AgentGroupsView[]; current: AgentGroupsView | null; onChange: (agent: string) => void }) {
+  const tabs = views.filter((view) => view.connected || view.agent === current?.agent);
+  const others = views.filter((view) => !tabs.includes(view));
+  return (
+    <div className="gw-routing-agents">
+      <div aria-label={t("按 Agent 编辑模型组")} className="tp-tabs" role="group">
+        {tabs.map((view) => (
+          <button
+            aria-pressed={view.agent === current?.agent}
+            data-active={view.agent === current?.agent}
+            key={view.agent}
+            onClick={() => onChange(view.agent)}
+            title={view.connected ? undefined : t("还没接入本地服务")}
+            type="button"
+          >
+            <AgentGlyph agent={view.agent} />
+            {view.name}
+          </button>
+        ))}
+      </div>
+      {others.length ? (
+        <AppSelect
+          label={t("其它 Agent")}
+          onChange={onChange}
+          options={others.map((view) => ({ value: view.agent, label: view.name, hint: view.customized ? t("没接入，单独配置过模型组") : t("没接入") }))}
+          placeholder={t("其它 Agent")}
+          size="sm"
+          value=""
+        />
+      ) : null}
+    </div>
   );
 }
 
@@ -412,7 +531,9 @@ function viewOf(views: Map<string, MemberView>, model: string): MemberView {
 
 /** 卡片只在组本身、它用到的成员状态或 busy 变了时重渲染（回调每次都是新的，但只依赖组和 run，不比较）。 */
 function sameGroupCard(previous: GroupCardProps, next: GroupCardProps): boolean {
-  if (previous.busy !== next.busy || previous.auto !== next.auto || Boolean(previous.onReset) !== Boolean(next.onReset)) return false;
+  if (previous.source !== next.source || previous.sharedWith !== next.sharedWith) return false;
+  if (previous.busy !== next.busy || previous.auto !== next.auto || Boolean(previous.onReset) !== Boolean(next.onReset) || Boolean(previous.onWeightChange) !== Boolean(next.onWeightChange)) return false;
+  if (previous.unavailable !== next.unavailable && JSON.stringify(previous.unavailable ?? {}) !== JSON.stringify(next.unavailable ?? {})) return false;
   if (previous.group !== next.group && JSON.stringify(previous.group) !== JSON.stringify(next.group)) return false;
   if (previous.views === next.views) return true;
   const models = [...next.group.members.map((member) => member.model), next.group.imageInputModel ?? ""];
@@ -421,7 +542,11 @@ function sameGroupCard(previous: GroupCardProps, next: GroupCardProps): boolean 
 
 type GroupCardProps = {
   group: GatewayGroupEntry;
+  source?: string;
+  sharedWith?: string;
   views: Map<string, MemberView>;
+  /** 成员 → 对当前 Agent 用不了的原因（#2972）；自动组没有。 */
+  unavailable?: Record<string, string>;
   busy: string | null;
   auto?: boolean;
   onChange: (patch: GroupSettingsPatch) => void;
@@ -430,6 +555,7 @@ type GroupCardProps = {
   onReorder: (models: string[]) => Promise<boolean>;
   onToggleEnabled: () => void;
   onReset?: () => void;
+  onWeightChange?: (model: string, weight: number) => Promise<boolean>;
 };
 
 const routeMemberCollision: CollisionDetection = (args) =>
@@ -438,7 +564,10 @@ const routeMemberCollision: CollisionDetection = (args) =>
 /** 一张组卡片：标题（名字、Agent 里怎么选它）、路由方式、会话固定、成员列表（状态、额度、耗时）、隐藏成员。 */
 const GroupCard = memo(function GroupCard({
   group,
+  source,
+  sharedWith,
   views,
+  unavailable = NO_UNAVAILABLE,
   busy,
   auto = false,
   onChange,
@@ -447,12 +576,14 @@ const GroupCard = memo(function GroupCard({
   onReorder,
   onToggleEnabled,
   onReset,
+  onWeightChange,
 }: GroupCardProps) {
   const [sorting, setSorting] = useState(false);
   const [pendingOrder, setPendingOrder] = useState<string[] | null>(null);
   const manual = group.mode === "manual";
+  const imageBlocked = group.imageInputModel && unavailable[group.imageInputModel.trim()];
   const picked = manual ? (group.members.find((member) => member.model.toLowerCase() === (group.pick ?? "").toLowerCase()) ?? group.members[0])?.model : "";
-  const sortable = canReorderGroupMembers(group);
+  const sortable = !source && canReorderGroupMembers(group);
   const orderLocked = busy !== null || pendingOrder !== null;
   const disabled = orderLocked || sorting;
   const sensors = useSensors(
@@ -477,7 +608,7 @@ const GroupCard = memo(function GroupCard({
     <ol className="gw-route-members" data-manual={manual} data-sortable={sortable}>
       {members.map((member, index) => (
         <RouteMember
-          disabled={orderLocked}
+          disabled={orderLocked || Boolean(source)}
           id={memberKeys[index]}
           index={index}
           key={memberKeys[index]}
@@ -485,8 +616,10 @@ const GroupCard = memo(function GroupCard({
           member={member}
           mode={group.mode}
           onPick={() => onChange({ pick: member.model })}
+          onWeightChange={onWeightChange ? (weight) => onWeightChange(member.model, weight) : undefined}
           picked={picked === member.model}
           sortable={sortable}
+          unavailable={unavailable[member.model.trim()]}
           view={viewOf(views, member.model)}
         />
       ))}
@@ -499,43 +632,55 @@ const GroupCard = memo(function GroupCard({
         <span className="gw-route-group-icon">{auto ? <Shuffle className="h-4 w-4" /> : <Waypoints className="h-4 w-4" />}</span>
         <div className="gw-route-group-title">
           <strong>{auto ? prettyModelName(group.name) : group.name}</strong>
-          <code className="gw-chip" title={auto ? t("Agent 里选这个名字就走这个组") : t("模型组")}>{auto ? group.name : `${GROUP_MODEL_PREFIX}${group.name}`}</code>
+          <code className="gw-chip" title={auto ? t("Agent 里选这个名字就走这个组") : t("模型组")}>{auto ? group.name : `${GROUP_MODEL_PREFIX}${group.id}`}</code>
+          {source ? <span className="gw-pill gw-pill-outline">{tf("来自 {0}", [source])}</span> : sharedWith ? (
+            <span className="gw-pill gw-pill-outline gw-shared-with" title={sharedWith}>{tf("共享给 {0}", [sharedWith])}</span>
+          ) : null}
           {auto ? <span className="gw-pill gw-pill-outline">{t("自动")}</span> : null}
           {!auto && group.imageInputModel ? (
-            <span className="gw-pill gw-pill-outline" title={tf("请求里带图片时改发给 {0}", [viewOf(views, group.imageInputModel).view.title])}>{t("图像输入")}</span>
+            <span className="gw-pill gw-pill-outline" data-tone={imageBlocked ? "warning" : undefined} title={tf("请求里带图片时改发给 {0}", [viewOf(views, group.imageInputModel).view.title])}>
+              {t("图像输入")}{imageBlocked ? ` · ${t(imageBlocked)}` : ""}
+            </span>
           ) : null}
         </div>
-        <div className="gw-route-group-controls">
-          <AppSelect
-            disabled={disabled}
-            label={t("路由方式")}
-            onChange={(mode) => onChange({ mode })}
-            options={MODE_OPTIONS.map((mode) => ({ value: mode, label: t(groupModeLabel(mode)), hint: t(groupModeDescription(mode)) }))}
-            size="sm"
-            value={group.mode}
-          />
-          <AppSelect
-            disabled={disabled || manual}
-            label={t("会话固定")}
-            onChange={(sticky) => onChange({ sticky })}
-            options={STICKY_OPTIONS.map((sticky) => ({ value: sticky, label: t(groupStickyLabel(sticky)), hint: t(groupStickyDescription(sticky)) }))}
-            size="sm"
-            title={manual ? t("手动模式只用选中的那个成员，不需要会话固定") : undefined}
-            value={group.sticky ?? "cache"}
-          />
-          {/* 次要操作收进三点菜单。 */}
-          <Menu label={t("组操作")}>
-            <MenuItem checked={group.hideMembers === true} disabled={disabled} onClick={() => onChange({ hideMembers: !group.hideMembers })}>
-              <span title={t("打开后，组里的模型不再单独出现在 Agent 的模型列表里，只能通过这个组来选；直接写名字仍然能用。")}>{t("隐藏成员")}</span>
-            </MenuItem>
-            {onEdit ? <MenuItem disabled={disabled} onClick={onEdit}>{t("编辑")}</MenuItem> : null}
-            {onReset ? <MenuItem disabled={disabled} onClick={onReset}><span title={t("回到依次、缓存期内固定、不隐藏成员")}>{t("恢复默认")}</span></MenuItem> : null}
-            {onDelete ? <MenuItem danger disabled={disabled} onClick={onDelete}>{t("删除")}</MenuItem> : null}
-          </Menu>
-        </div>
-        <span className="gw-route-group-switch" title={t("启用模型组")}>
-          <Switch label={tf("启用模型组 {0}", [group.name])} pending={disabled} on={auto ? !(group as AutoGroupEntry).hidden : !group.disabled} onToggle={onToggleEnabled} />
-        </span>
+        {source ? (
+          <div className="gw-route-group-controls">
+            <span className="gw-muted">{group.disabled ? t("模型组已停用") : t(groupModeLabel(group.mode))}</span>
+            <button className="cx-secondary" disabled={disabled} onClick={onEdit} type="button">{tf("到 {0} 编辑", [source])}</button>
+          </div>
+        ) : <>
+          <div className="gw-route-group-controls">
+            <AppSelect
+              disabled={disabled}
+              label={t("路由方式")}
+              onChange={(mode) => onChange({ mode })}
+              options={MODE_OPTIONS.map((mode) => ({ value: mode, label: t(groupModeLabel(mode)), hint: t(groupModeDescription(mode)) }))}
+              size="sm"
+              value={group.mode}
+            />
+            <AppSelect
+              disabled={disabled || manual}
+              label={t("会话固定")}
+              onChange={(sticky) => onChange({ sticky })}
+              options={STICKY_OPTIONS.map((sticky) => ({ value: sticky, label: t(groupStickyLabel(sticky)), hint: t(groupStickyDescription(sticky)) }))}
+              size="sm"
+              title={manual ? t("手动模式只用选中的那个成员，不需要会话固定") : undefined}
+              value={group.sticky ?? "cache"}
+            />
+            {/* 次要操作收进三点菜单。 */}
+            <Menu label={t("组操作")}>
+              <MenuItem checked={group.hideMembers === true} disabled={disabled} onClick={() => onChange({ hideMembers: !group.hideMembers })}>
+                <span title={t("打开后，组里的模型不再单独出现在 Agent 的模型列表里，只能通过这个组来选；直接写名字仍然能用。")}>{t("隐藏成员")}</span>
+              </MenuItem>
+              {onEdit ? <MenuItem disabled={disabled} onClick={onEdit}>{t("编辑")}</MenuItem> : null}
+              {onReset ? <MenuItem disabled={disabled} onClick={onReset}><span title={t("回到依次、缓存期内固定、不隐藏成员")}>{t("恢复默认")}</span></MenuItem> : null}
+              {onDelete ? <MenuItem danger disabled={disabled} onClick={onDelete}>{t("删除")}</MenuItem> : null}
+            </Menu>
+          </div>
+          <span className="gw-route-group-switch" title={t("启用模型组")}>
+            <Switch label={tf("启用模型组 {0}", [group.name])} pending={disabled} on={auto ? !(group as AutoGroupEntry).hidden : !group.disabled} onToggle={onToggleEnabled} />
+          </span>
+        </>}
       </header>
       {sortable ? (
         <DndContext collisionDetection={routeMemberCollision} onDragCancel={() => setSorting(false)} onDragEnd={finishDrag} onDragStart={() => setSorting(true)} sensors={sensors}>
@@ -558,8 +703,10 @@ function RouteMember({
   picked,
   sortable,
   view: { target, view, status, speed },
+  unavailable,
   disabled,
   onPick,
+  onWeightChange,
 }: {
   id: string;
   member: GroupMember;
@@ -569,9 +716,31 @@ function RouteMember({
   picked: boolean;
   sortable: boolean;
   view: MemberView;
+  /** 对当前 Agent 用不了的原因（#2972）：成员留着、不参与调用，不能选；供应商恢复后自动可用。 */
+  unavailable?: string;
   disabled: boolean;
   onPick: () => void;
+  onWeightChange?: (weight: number) => Promise<boolean>;
 }) {
+  const [weightText, setWeightText] = useState<string | null>(null);
+  const [pendingWeight, setPendingWeight] = useState<number | null>(null);
+  const cancelWeightRef = useRef(false);
+  useEffect(() => {
+    if (mode !== "weighted") setWeightText(null);
+  }, [mode]);
+  const commitWeight = async (raw: string | null) => {
+    setWeightText(null);
+    if (raw === null || !onWeightChange) return;
+    const parsed = parseWeight(raw);
+    const next = parsed === null ? null : Math.min(parsed, 0xffff_ffff);
+    if (next === null || next === member.weight) return;
+    setPendingWeight(next);
+    try {
+      await onWeightChange(next);
+    } finally {
+      setPendingWeight(null);
+    }
+  };
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
     id,
     disabled: !sortable || disabled,
@@ -601,8 +770,48 @@ function RouteMember({
         <strong>{name}</strong>
         <small>{target ? prettyModelName(target.model) : view.group ? view.sub : member.model}</small>
       </span>
-      {mode === "weighted" ? <span className="gw-route-member-weight">{tf("权重 {0}", [member.weight])}</span> : null}
-      {status ? <span className="gw-route-member-status" data-state={status.state}><MemberStatusLabel status={status} /></span> : null}
+      {mode === "weighted" ? (
+        onWeightChange ? (
+          <label className="gw-inline-field gw-route-member-weight gw-route-member-weight-editor">
+            <span>{t("权重")}</span>
+            <input
+              className="gw-inline-input gw-weight-input"
+              disabled={disabled || pendingWeight !== null || Boolean(unavailable)}
+              min={1}
+              onBlur={() => {
+                if (cancelWeightRef.current) {
+                  cancelWeightRef.current = false;
+                  setWeightText(null);
+                  return;
+                }
+                void commitWeight(weightText);
+              }}
+              onChange={(event) => setWeightText(event.currentTarget.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  event.currentTarget.blur();
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  cancelWeightRef.current = true;
+                  setWeightText(null);
+                  event.currentTarget.blur();
+                }
+              }}
+              type="number"
+              value={weightText ?? String(pendingWeight ?? member.weight)}
+            />
+          </label>
+        ) : (
+          <span className="gw-route-member-weight">{tf("权重 {0}", [member.weight])}</span>
+        )
+      ) : null}
+      {unavailable ? (
+        <span className="gw-route-member-status" data-state="unavailable" title={t("这个成员留在组里，但不参与调用；供应商恢复后自动可用")}>
+          <XCircle aria-hidden="true" className="h-3.5 w-3.5" />
+          {t(unavailable)}
+        </span>
+      ) : status ? <span className="gw-route-member-status" data-state={status.state}><MemberStatusLabel status={status} /></span> : null}
       {quota ? <QuotaBadge quota={quota} /> : null}
       {speed !== null ? <small className="gw-route-member-speed" title={t("最近的平均首包耗时")}>{formatElapsed(speed)}</small> : null}
     </>
@@ -612,12 +821,12 @@ function RouteMember({
       className="gw-route-member"
       data-dragging={isDragging || undefined}
       data-picked={picked}
-      data-state={status?.state ?? "idle"}
+      data-state={unavailable ? "unavailable" : status?.state ?? "idle"}
       ref={sortable ? setNodeRef : undefined}
       style={sortable ? { transform: DndCSS.Translate.toString(transform && { ...transform, x: 0 }), transition } : undefined}
     >
       {manual ? (
-        <button className="gw-route-member-row" disabled={disabled || picked} onClick={onPick} title={picked ? t("正在用这一个") : t("改成只用这一个")} type="button">{body}</button>
+        <button className="gw-route-member-row" disabled={disabled || picked || Boolean(unavailable)} onClick={onPick} title={unavailable ? t(unavailable) : picked ? t("正在用这一个") : t("改成只用这一个")} type="button">{body}</button>
       ) : (
         <div className="gw-route-member-row">{body}</div>
       )}
@@ -801,14 +1010,25 @@ function GroupEditor({
   onSave,
   onCancel,
   onManageProviders,
+  owner,
+  agentViews,
+  unavailable = NO_UNAVAILABLE,
 }: {
+  /** 编辑哪个 Agent 的路由组（#2972）：池里只剩它已接入、已打开的供应商。 */
   payload: GatewayPayload | null;
+  owner: AgentGroupsView | null;
+  agentViews: AgentGroupsView[];
+  /** 已有成员 → 对这个 Agent 用不了的原因：保留但标出来，不能改权重。 */
+  unavailable?: Record<string, string>;
   group: GatewayGroupEntry | null;
   busy: string | null;
-  onSave: (input: { id: string; name: string; mode: GroupMode; sticky: GroupSticky; members: GroupMember[]; imageInputModel: string }) => void;
+  onSave: (input: { id: string; name: string; mode: GroupMode; sticky: GroupSticky; members: GroupMember[]; imageInputModel: string; sharedWith?: string[] }) => void;
   onCancel: () => void;
   onManageProviders?: () => void;
 }) {
+  const editingFor = owner?.name;
+  const recipients = owner?.sharedFrom ? agentViews.filter((view) => view.agent !== owner.agent) : [];
+  const [sharedWith, setSharedWith] = useState<string[]>(group?.sharedWith ?? []);
   const [name, setName] = useState(group?.name ?? "");
   const [mode, setMode] = useState<GroupMode>(group?.mode ?? "inOrder");
   const [sticky, setSticky] = useState<GroupSticky>(group?.sticky ?? "cache");
@@ -823,8 +1043,8 @@ function GroupEditor({
   const [pickingImage, setPickingImage] = useState(false);
   const imageRef = useRef<HTMLDivElement>(null);
   // 改过就算未保存：Esc、点遮罩、关闭、取消都先确认再丢弃。「添加成员」浮层、模式下拉开着时 Esc 先关它们（Esc 栈）。
-  const [initial] = useState(() => JSON.stringify([group?.name ?? "", group?.mode ?? "inOrder", group?.sticky ?? "cache", group?.members ?? [], group?.imageInputModel ?? ""]));
-  const dirty = pattern.trim() !== "" || JSON.stringify([name, mode, sticky, members, imageInputModel]) !== initial;
+  const [initial] = useState(() => JSON.stringify([group?.name ?? "", group?.mode ?? "inOrder", group?.sticky ?? "cache", group?.members ?? [], group?.imageInputModel ?? "", group?.sharedWith ?? []]));
+  const dirty = pattern.trim() !== "" || JSON.stringify([name, mode, sticky, members, imageInputModel, sharedWith]) !== initial;
   const titleId = useId();
   const { requestClose, backdropProps, dialogProps } = useModalShell<HTMLFormElement>({ onClose: onCancel, dirty, labelledBy: titleId });
   // 权重输入框正在编辑的原始文字（允许暂时为空），失焦时再规范成 ≥ 1 的整数。
@@ -835,7 +1055,12 @@ function GroupEditor({
     next.splice(Math.max(0, Math.min(next.length, index + delta)), 0, item);
     setMembers(next);
   };
-  const error = !name.trim() ? t("请填写模型组名称") : members.length === 0 ? t("模型组至少要有一个成员") : "";
+  const conflict = owner && groupShareConflict(agentViews, owner.agent, group?.id ?? "", name, sharedWith);
+  const error = !name.trim() ? t("请填写模型组名称")
+    : conflict ? tf("{0} 已有同名或同 ID 的组「{1}」(group/{2})。请改名、另建组或取消该选择。", [conflict.agent, conflict.group.name, conflict.group.id])
+    : members.length === 0 ? t("模型组至少要有一个成员") : "";
+  // 新建弹窗刚打开、用户还没动过表单时不直接亮红字，动过或编辑现有组时才显示校验错误。
+  const visibleError = Boolean(group) || dirty ? error : "";
   const modes: Array<{ value: GroupMode; label: string }> = [
     { value: "inOrder", label: t("依次") },
     { value: "rotate", label: t("轮换") },
@@ -844,7 +1069,6 @@ function GroupEditor({
     { value: "fast", label: t("速度优先") },
     { value: "manual", label: t("手动") },
   ];
-  const stickies: GroupSticky[] = ["cache", "session", "off"];
   const patternText = pattern.trim();
   const patternHits = isPattern(patternText) ? patternMatches(payload, patternText) : [];
   const addPattern = () => {
@@ -865,19 +1089,46 @@ function GroupEditor({
         className="gw-modal gw-group-modal"
         onSubmit={(event) => {
           event.preventDefault();
-          if (!error) onSave({ id: group?.id ?? "", name: name.trim(), mode, sticky, members, imageInputModel });
+          if (!error) onSave({ id: group?.id ?? "", name: name.trim(), mode, sticky, members, imageInputModel, sharedWith: owner?.sharedFrom ? sharedWith : undefined });
         }}
       >
         <header>
           <span className="gw-avatar gw-avatar-plus"><Waypoints className="h-4 w-4" /></span>
-          <strong id={titleId}>{group ? tf("编辑 {0}", [group.name]) : t("新建模型组")}</strong>
+          <strong id={titleId}>
+            {group ? tf("编辑 {0}", [group.name]) : t("新建模型组")}
+            {editingFor ? <small className="gw-muted gw-editor-agent">{tf("· {0} 的模型组", [editingFor])}</small> : null}
+          </strong>
           <button aria-label={t("关闭")} className="gw-icon-button" onClick={() => void requestClose()} type="button"><X className="h-4 w-4" /></button>
         </header>
         <div className="gw-modal-body">
           <label className="gw-field">
-            <span>{t("名称")} <small>{name.trim() ? `${GROUP_MODEL_PREFIX}${name.trim()}` : ""}</small></span>
+            <span>{t("名称")} <small>{group ? `${GROUP_MODEL_PREFIX}${group.id}` : ""}</small></span>
             <Input autoFocus data-autofocus onChange={(event) => setName(event.currentTarget.value)} placeholder={t("例如 日常编码")} value={name} />
           </label>
+          {recipients.length ? (
+            <div className="gw-field">
+              <span>{t("共享给其他 Agent")}</span>
+              <div aria-label={t("共享给其他 Agent")} className="gw-tabs gw-share-targets" role="group">
+                {recipients.map(({ agent, name, connected }) => {
+                  const selected = sharedWith.includes(agent);
+                  return (
+                    <button
+                      aria-pressed={selected}
+                      data-active={selected}
+                      key={agent}
+                      onClick={() => setSharedWith(selected ? sharedWith.filter((id) => id !== agent) : [...sharedWith, agent])}
+                      title={connected ? undefined : t("还没接入本地服务")}
+                      type="button"
+                    >
+                      <AgentGlyph agent={agent} />{name}
+                      {selected ? <Check aria-hidden="true" className="h-3.5 w-3.5" /> : null}
+                    </button>
+                  );
+                })}
+              </div>
+              <small className="gw-muted">{t("不选则仅当前 Agent 使用。源组的修改会同步给所选 Agent，各自跳过未接入或已关闭的供应商。")}</small>
+            </div>
+          ) : null}
           <div className="gw-field">
             <span>{t("模式")}</span>
             <div aria-label={t("模式")} className="gw-tabs gw-mode-tabs" role="radiogroup">
@@ -892,7 +1143,7 @@ function GroupEditor({
           <div className="gw-field">
             <span>{t("会话固定")}</span>
             <div aria-label={t("会话固定")} className="gw-tabs gw-mode-tabs" role="radiogroup">
-              {stickies.map((item) => (
+              {STICKY_OPTIONS.map((item) => (
                 <button aria-checked={sticky === item} data-active={sticky === item} key={item} onClick={() => setSticky(item)} role="radio" type="button">
                   {t(groupStickyLabel(item))}
                 </button>
@@ -907,12 +1158,15 @@ function GroupEditor({
                 const view = modelDisplay(payload, member.model);
                 const wildcard = isPattern(member.model);
                 const hits = wildcard ? patternMatches(payload, member.model) : [];
+                const blocked = unavailable[member.model.trim()];
                 return (
-                  <div className="gw-member-edit" data-pattern={wildcard} key={`${member.model}-${index}`}>
-                    {wildcard ? <Asterisk className="gw-picker-glyph h-4 w-4" /> : view.group ? <Waypoints className="gw-picker-glyph h-4 w-4" /> : <Avatar name={view.sub || view.title} size="sm" />}
+                  <div className="gw-member-edit" data-pattern={wildcard} data-unavailable={blocked ? true : undefined} key={`${member.model}-${index}`}>
+                    {blocked ? <XCircle aria-label={t("不可用")} className="gw-picker-glyph gw-member-unavailable-icon h-4 w-4" /> : wildcard ? <Asterisk className="gw-picker-glyph h-4 w-4" /> : view.group ? <Waypoints className="gw-picker-glyph h-4 w-4" /> : <Avatar name={view.sub || view.title} size="sm" />}
                     <span className="gw-member-edit-name">
-                      <strong>{wildcard ? member.model : view.title}</strong>
-                      {wildcard ? (
+                      <strong>{wildcard || blocked ? member.model : view.title}</strong>
+                      {blocked ? (
+                        <small className="gw-member-unavailable" title={t("这个成员留在组里，但不参与调用；供应商恢复后自动可用")}>{tf("不可用：{0}", [t(blocked)])}</small>
+                      ) : wildcard ? (
                         <small title={hits.join("\n")}>{hits.length ? tf("通配符 · 现在匹配 {0} 个模型", [hits.length]) : t("通配符 · 现在没有匹配的模型")}</small>
                       ) : (
                         <small>{view.group ? view.sub : view.sub || t("池里还没有提供它的供应商")}</small>
@@ -923,6 +1177,7 @@ function GroupEditor({
                         <span>{t("权重")}</span>
                         <input
                           className="gw-inline-input gw-weight-input"
+                          disabled={Boolean(blocked)}
                           min={1}
                           onBlur={() => {
                             setWeightText((previous) => {
@@ -1049,7 +1304,7 @@ function GroupEditor({
           </div>
         </div>
         <footer>
-          <span className="gw-error">{error}</span>
+          <span className="gw-error">{visibleError}</span>
           <Button onClick={() => void requestClose()} size="sm" type="button" variant="ghost">{t("取消")}</Button>
           <Button disabled={busy !== null || Boolean(error)} size="sm" type="submit">{busy ? t("保存中") : t("保存")}</Button>
         </footer>
@@ -1153,6 +1408,7 @@ function GatewayView({
   run,
   notify,
   extraSettings,
+  onOpenCodexProviderSettings,
   defaultAdvancedOpen = false,
 }: {
   payload: GatewayPayload | null;
@@ -1160,12 +1416,24 @@ function GatewayView({
   run: Run;
   notify: Notify;
   extraSettings?: ReactNode;
+  onOpenCodexProviderSettings?: (addDirectProvider?: boolean) => void;
   defaultAdvancedOpen?: boolean;
 }) {
   // 刚复制的那一行，图标短暂换成对勾。
   const [copied, setCopied] = useState<string | null>(null);
   // 刚换过 token 的 Agent：那一行给个「复制新 token」，方便贴到手动填过 token 的地方。
   const [rotated, setRotated] = useState<string | null>(null);
+  const [redactionText, setRedactionText] = useState(() =>
+    (payload?.gateway.redaction?.rules ?? []).map((r) => (r.isRegex ? `regex:${r.pattern}` : r.pattern)).join("\n"),
+  );
+  useEffect(() => {
+    setRedactionText(
+      (payload?.gateway.redaction?.rules ?? [])
+        .map((r) => (r.isRegex ? `regex:${r.pattern}` : r.pattern))
+        .join("\n"),
+    );
+  }, [payload?.gateway.redaction]);
+  const [captureBusy, setCaptureBusy] = useState(false);
   if (!payload) return null;
   const mode = payload.gateway.keyPolicy.mode;
   const disableOnAuthError = payload.gateway.keyPolicy.disableOnAuthError !== false;
@@ -1173,8 +1441,51 @@ function GatewayView({
   const modelSuffix = payload.gateway.modelSuffix !== false;
   const localDiscovery = payload.gateway.localLoginDiscovery === true;
   const responsesWebsocket = payload.gateway.responsesWebsocket === true;
-  const websocketHint = t("Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。");
+  const websocketPresentation = codexWebsocketPresentation(
+    responsesWebsocket,
+    payload.codexWebsocketStatus,
+    payload.relayProfilesEnabled,
+  );
   const subagentFollow = payload.gateway.subagentModelFollowRequest === true;
+  const redaction = payload.gateway.redaction ?? { enabled: false, builtinPatterns: true, rules: [] };
+  const redactionEnabled = redaction.enabled === true;
+  const toggleCapture = async () => {
+    const next = !payload.gateway.bodyCapture;
+    if (captureBusy) return;
+    setCaptureBusy(true);
+    try {
+      if (next && !(await confirmEnableBodyCapture())) return;
+      const result = await invoke<{ status: string; message?: string; enabled?: boolean }>("request_inspect_request", {
+        action: "setEnabled", payload: { enabled: next },
+      });
+      if (result.status !== "ok" || result.enabled !== next) throw new Error(result.message || t("操作失败"));
+      await refreshGateway();
+      await notify(t("报文抓包"), next ? t("已开启请求报文抓包。") : t("已关闭请求报文抓包。"), "ok");
+    } catch (error) {
+      await notify(t("报文抓包"), String(error), "failed");
+    } finally {
+      setCaptureBusy(false);
+    }
+  };
+  const saveRedaction = (nextEnabled: boolean, nextBuiltin: boolean, rawLines: string) => {
+    const rules = rawLines
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line, index) => {
+        const isRegex = line.startsWith("regex:");
+        const pattern = isRegex ? line.slice(6).trim() : line;
+        return { id: `rule-${index + 1}`, name: pattern.slice(0, 24), pattern, isRegex, enabled: true };
+      })
+      .filter((r) => r.pattern.length > 0);
+    return run(
+      "redaction",
+      "save_gateway_redaction",
+      { redaction: { enabled: nextEnabled, builtinPatterns: nextBuiltin, rules } },
+      t("保存敏感数据脱敏设置"),
+      true,
+    );
+  };
   const saveOptions = (keyRotation: string, restore: boolean, disableAuth = disableOnAuthError) =>
     void run("options", "save_gateway_options", { keyRotation, restoreOnExit: restore, disableOnAuthError: disableAuth }, t("保存本地服务选项"), true);
   const listen = `http://127.0.0.1:${payload.port}`;
@@ -1252,8 +1563,9 @@ function GatewayView({
         </CxRow>
         <details className="cx-set-disclosure" open={defaultAdvancedOpen || undefined}>
           <summary>
-            {t("更多设置与接入地址")}
-            <span className="cx-set-summary-hint">{t("模型后缀 · WebSocket · 超时 · 各 Agent 地址")}</span>
+            {t("连接与接入地址")}
+            {websocketPresentation.summaryAlert ? <CxBadge tone="warn">{t("WebSocket 未生效")}</CxBadge> : null}
+            <span className="cx-set-summary-hint">{t("模型后缀 · WebSocket · 超时 · 接入地址")}</span>
           </summary>
           <CxRow detail={suffixHint} title={t("模型名后带供应商")}>
             <Switch
@@ -1263,7 +1575,32 @@ function GatewayView({
               onToggle={() => void run("model-suffix", "save_gateway_model_suffix", { enabled: !modelSuffix }, t("保存本地服务选项"), true)}
             />
           </CxRow>
-          <CxRow detail={websocketHint} title={t("Codex 用 WebSocket 连接")}>
+          <CxRow
+            badges={websocketPresentation.badgeLabel ? <CxBadge tone={websocketPresentation.badgeTone}>{t(websocketPresentation.badgeLabel)}</CxBadge> : null}
+            className="gw-ws-row"
+            detail={t(websocketPresentation.detail)}
+            title={t("Codex 用 WebSocket 连接")}
+          >
+            {websocketPresentation.canSync && websocketPresentation.syncButtonLabel ? (
+              <button
+                className="cx-secondary"
+                disabled={busy !== null}
+                onClick={() => void run("sync-codex-websocket", "sync_codex_websocket_config", undefined, t("同步 Codex WebSocket 配置"))}
+                type="button"
+              >
+                {t(websocketPresentation.syncButtonLabel)}
+              </button>
+            ) : null}
+            {websocketPresentation.blockedByRelaySwitch && onOpenCodexProviderSettings ? (
+              <button
+                className="cx-secondary"
+                disabled={busy !== null}
+                onClick={() => onOpenCodexProviderSettings()}
+                type="button"
+              >
+                {t("打开供应商页")}
+              </button>
+            ) : null}
             <Switch
               pending={busy !== null}
               label={t("Codex 用 WebSocket 连接")}
@@ -1277,17 +1614,6 @@ function GatewayView({
               label={t("发现本机已登录的订阅账号")}
               on={localDiscovery}
               onToggle={() => void run("local-login-discovery", "save_gateway_local_login_discovery", { enabled: !localDiscovery }, t("保存本地服务选项"), true)}
-            />
-          </CxRow>
-          <CxRow
-            detail={t("默认让子智能体继承父回合的模型和供应商，避免被悄悄换到别家；打开后按 Codex 实际请求的模型发送，例如 code review 指定了别的模型。")}
-            title={t("子智能体使用自己请求的模型")}
-          >
-            <Switch
-              pending={busy !== null}
-              label={t("子智能体使用自己请求的模型")}
-              on={subagentFollow}
-              onToggle={() => void run("subagentModel", "save_gateway_subagent_model_policy", { followRequest: !subagentFollow }, t("保存子智能体模型策略"), true)}
             />
           </CxRow>
           {extraSettings}
@@ -1320,6 +1646,91 @@ function GatewayView({
             );
           })}
         </details>
+        <GatewayExtrasPanel
+          busy={busy !== null}
+          notify={notify}
+          onChanged={() => void refreshGateway()}
+          redactionEnabled={redactionEnabled}
+          captureEnabled={Boolean(payload.gateway.bodyCapture)}
+          requestOptions={
+            <>
+              <CxRow
+                detail={t("默认让子智能体继承父回合的模型和供应商，避免被悄悄换到别家；打开后按 Codex 实际请求的模型发送，例如 code review 指定了别的模型。")}
+                title={t("子智能体使用自己请求的模型")}
+              >
+                <Switch
+                  pending={busy !== null}
+                  label={t("子智能体使用自己请求的模型")}
+                  on={subagentFollow}
+                  onToggle={() => void run("subagentModel", "save_gateway_subagent_model_policy", { followRequest: !subagentFollow }, t("保存子智能体模型策略"), true)}
+                />
+              </CxRow>
+              {subagentFollow ? (
+                <CxRow
+                  detail={t("子智能体只指定模型名时，优先用父回合明确选定且提供该模型的供应商。保留角色分工和自定义路由；无法确认时按常规路由，可能使用其他供应商。")}
+                  title={t("优先使用父回合的供应商")}
+                >
+                  <Switch
+                    pending={busy !== null}
+                    label={t("优先使用父回合的供应商")}
+                    on={payload.gateway.subagentPreferParentProvider === true}
+                    onToggle={() => void run("subagentModel", "save_gateway_subagent_model_policy", { followRequest: true, preferParentProvider: !payload.gateway.subagentPreferParentProvider }, t("保存子智能体模型策略"), true)}
+                  />
+                </CxRow>
+              ) : null}
+              <CxRow
+                detail={t("请求发往上游前将 API Key、私钥和自定义敏感词替换为占位符，模型返回时自动还原；默认关闭。")}
+                title={t("敏感数据脱敏（实验）")}
+              >
+                <Switch
+                  pending={busy !== null}
+                  label={t("敏感数据脱敏（实验）")}
+                  on={redactionEnabled}
+                  onToggle={() => void saveRedaction(!redactionEnabled, redaction.builtinPatterns !== false, redactionText)}
+                />
+              </CxRow>
+              {redactionEnabled ? (
+                <div style={{ padding: "8px 16px 12px", display: "grid", gap: 8 }}>
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+                    <input
+                      checked={redaction.builtinPatterns !== false}
+                      onChange={(event) => void saveRedaction(true, event.target.checked, redactionText)}
+                      type="checkbox"
+                    />
+                    <span>{t("内置常见密钥识别（OpenAI / GitHub / AWS / PEM 私钥等）")}</span>
+                  </label>
+                  <textarea
+                    aria-label={t("自定义脱敏词或正则")}
+                    onChange={(event) => setRedactionText(event.target.value)}
+                    placeholder={t("每行一条敏感词；以 regex: 开头表示正则表达式")}
+                    rows={3}
+                    style={{ width: "100%", fontFamily: "var(--font-mono, monospace)", fontSize: 12 }}
+                    value={redactionText}
+                  />
+                  <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                    <button
+                      className="cx-secondary"
+                      disabled={busy !== null}
+                      onClick={() => void saveRedaction(true, redaction.builtinPatterns !== false, redactionText)}
+                      type="button"
+                    >
+                      {t("保存脱敏规则")}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </>
+          }
+          captureControl={
+            <CxRow
+              detail={t("仅在内存保留最近 80 条请求与响应。正文可能含对话和密钥，关闭后已有记录仍保留到清空或退出。")}
+              title={t("请求报文抓包与重放")}
+            >
+              <Switch disabled={busy !== null || captureBusy} pending={captureBusy} label={t("请求报文抓包与重放")}
+                on={Boolean(payload.gateway.bodyCapture)} onToggle={() => void toggleCapture()} />
+            </CxRow>
+          }
+        />
       </CxCard>
     </CxSection>
   );

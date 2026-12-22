@@ -7,10 +7,13 @@ import { appConfirm } from "./app-dialog";
 import { enhancementPlatformFromUserAgent } from "./enhancement-catalog";
 import { defaultWhaleBalanceSettings, normalizeWhaleBalanceSettings } from "./whale-settings";
 import { defaultDictationSettings, normalizeDictationSettings } from "./dictation-settings";
+import { defaultWebSearchSettings, normalizeWebSearchSettings, type WebSearchSettingsIssue } from "./web-search-settings";
 import { providerAvatarText } from "./provider-name";
 import { defaultDreamSkinTheme, normalizeDreamSkinTheme } from "./dream-skin";
+import { normalizeUpstreamHeaderTimeoutSecs } from "./upstream-header-timeout";
+import { normalizeRetryTimeoutSettings } from "./retry-timeout-settings";
 import { t, tf } from "@/i18n";
-import { globMatches, isPattern, maskAccountName, type GatewayPayload, type GatewayPoolEntry } from "./gateway-model";
+import { allGroups, globMatches, isPattern, maskAccountName, type GatewayPayload, type GatewayPoolEntry } from "./gateway-model";
 import { getGatewayState } from "./gateway-store";
 import {
   syncLegacyRelayFields,
@@ -63,6 +66,8 @@ export const APP_LOGO_URL = new URL("./assets/codex-plus-logo.png", import.meta.
 export const defaultSettings: BackendSettings = {
   codexHomePath: "",
   workspacesPath: "",
+  sessionSourceRules: [],
+  sessionRetentionPolicies: [],
   ...defaultWhaleBalanceSettings(),
   codexAppPath: "",
   codexAppAutoTakeover: false,
@@ -71,6 +76,7 @@ export const defaultSettings: BackendSettings = {
   claudeDesktopLocal: { enabled: false, model: "", localization: true, voiceInput: true, computerUse: false, backgroundMode: false },
   codexExtraArgs: [],
   dictation: defaultDictationSettings(),
+  webSearch: defaultWebSearchSettings(),
   providerSyncEnabled: false,
   sessionIndexRepairEnabled: true,
   threadModelFollowSwitchEnabled: false,
@@ -79,6 +85,8 @@ export const defaultSettings: BackendSettings = {
   updateAutoCheck: true,
   updateAutoDownload: true,
   updateSkippedVersion: "",
+  updateChannel: "",
+  updateDownloadMirror: "",
   ccsDbPath: "",
   providerSyncSavedProviders: [],
   providerSyncManualProviders: [],
@@ -98,7 +106,8 @@ export const defaultSettings: BackendSettings = {
   codexAppProxyRequestStatus: true,
   codexAppPasteFix: false,
   codexAppPromptArgs: true,
-  codexAppForceChineseLocale: false,
+  codexAppSlashSkillsBar: true,
+  codexAppForceChineseLocale: "off",
   codexAppThreadIdBadge: false,
   codexAppConversationView: false,
   codexAppThreadScrollRestore: true,
@@ -119,13 +128,17 @@ export const defaultSettings: BackendSettings = {
   // 「请求避震」默认关闭（#3336），与 Rust 默认值一致。
   protocolProxyAutoRetry: false,
   protocolProxyAutoRetryMaxAttempts: 5,
+  protocolProxyAutoRetryAttemptsVersion: 1,
   protocolProxyAutoRetryIntervalSeconds: 2,
+  protocolProxyAutoRetryTotalWaitSeconds: 120,
   protocolProxyAutoRetryStatusCodes: [],
   protocolProxyAutoRetryMode: "streaming",
   protocolProxyAutoRetryCommitDelayMs: 1000,
   protocolProxyMapUnlistedModels: false,
   helperMaxRequestBodyMib: 128,
   upstreamStreamHeaderTimeoutSecs: null,
+  upstreamConnectTimeoutSecs: 5,
+  upstreamStreamIdleTimeoutSecs: 300,
   codexAppCapacityAutoRetry: false,
   codexAppTurnRewind: false,
   codexAppStepwiseEnabled: false,
@@ -263,6 +276,8 @@ export function gatewayProviderDeleteImpact(
       || refsModel(binding.titleModel, exclude)
       || refsModel(binding.compactionModel, exclude)
       || refsModel(binding.autoReviewModel, exclude)
+      || refsModel(binding.memoryExtractModel, exclude)
+      || refsModel(binding.memoryConsolidationModel, exclude)
       || refsModel(binding.claudeRoles?.opus, exclude)
       || refsModel(binding.claudeRoles?.sonnet, exclude)
       || refsModel(binding.claudeRoles?.haiku, exclude)
@@ -275,7 +290,8 @@ export function gatewayProviderDeleteImpact(
   }
 
   const affectedGroups: string[] = [];
-  for (const group of payload.groups ?? []) {
+  // 删供应商会从所有 Agent 的路由组里移除它的成员（#2972）。
+  for (const group of allGroups(payload)) {
     const memberHit = group.members.some((member) => {
       const text = member.model.trim();
       if (!text) return false;
@@ -474,14 +490,7 @@ export function StatusBadge({ status = "unknown", label }: { status?: string; la
   return <CxBadge tone={tone}>{label ?? statusLabel(status)}</CxBadge>;
 }
 
-/** 开关图形。包着它的 `<label>` 行只有点这个图形才切换，点文字不切换（switch-only.ts 统一处理）。 */
-export function ToggleVisual() {
-  return (
-    <span aria-hidden="true" className="toggle-switch-visual">
-      <span className="toggle-switch-thumb" />
-    </span>
-  );
-}
+export { ToggleVisual } from "./ToggleVisual";
 
 export function formatProgressPercent(value: number): string {
   if (!Number.isFinite(value)) return "0.00";
@@ -713,13 +722,16 @@ export function healthItems(overview: OverviewResult | null): Array<{ title: str
   // 调试连接依赖 Codex 在运行：Codex 没启动时连不上是预期内的，显示为中性的「等待启动」而不是警告。
   const debuggerState = overview?.runtime_health?.debugger;
   const codexRunning = overview?.runtime_health?.codex_app?.status === "running";
-  // Codex 从 Dock / Finder 等外部启动时没带调试端口，增强脚本挂不上：提示原因，并给「重启并挂载」。
+  // Codex 从外部启动或自动更新换进程后没带调试端口，增强脚本挂不上：提示原因，并给「重启并挂载」。
+  const updatedHandover = overview?.latest_launch?.phase === "updated_handover";
   const debuggerHealth = overview?.runtime_health?.codex_unattached
     ? {
       title: t("调试连接状态"),
       status: "unattached",
       ok: false,
-      detail: t("Codex 不是经 Codex++ 启动的，增强脚本没有挂载；重启 Codex 即可挂载"),
+      detail: updatedHandover
+        ? t("Codex 自动更新后切换了新进程，增强脚本尚未挂载；重启 Codex 即可恢复")
+        : t("Codex 不是经 Codex++ 启动的，增强脚本没有挂载；重启 Codex 即可挂载"),
       icon: Bug,
       action: "restart" as const,
     }
@@ -811,6 +823,8 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
   return syncLegacyRelayFields({
     ...defaultSettings,
     ...settings,
+    sessionSourceRules: settings.sessionSourceRules ?? [],
+    sessionRetentionPolicies: settings.sessionRetentionPolicies ?? [],
     hiddenSidebarAgents: normalizeHiddenSidebarAgents(settings.hiddenSidebarAgents),
     usageHistoryEnabled: settings.usageHistoryEnabled === true,
     ...normalizeWhaleBalanceSettings(settings),
@@ -818,12 +832,13 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
     weixinConnectReasoningEffort: (settings.weixinConnectReasoningEffort || "").trim(),
     weixinConnectProjectId: (settings.weixinConnectProjectId || "").trim(),
     dictation: normalizeDictationSettings(settings.dictation),
+    webSearch: normalizeWebSearchSettings(settings.webSearch),
     relayProfilesEnabled: settings.relayProfilesEnabled !== false,
     // 「请求避震」默认关闭：只有显式开启才生效，旧设置里存过 true 的照旧开着。
     protocolProxyAutoRetry: settings.protocolProxyAutoRetry === true,
     // 默认关闭（opt-in），只有显式开启才生效。
     protocolProxyMapUnlistedModels: settings.protocolProxyMapUnlistedModels === true,
-    protocolProxyAutoRetryMaxAttempts: clampNumber(settings.protocolProxyAutoRetryMaxAttempts ?? 5, 0, 20),
+    ...normalizeRetryTimeoutSettings(settings),
     protocolProxyAutoRetryMode:
       settings.protocolProxyAutoRetryMode === "buffered"
         ? "buffered"
@@ -831,14 +846,10 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
           ? "streaming-legacy"
           : "streaming",
     protocolProxyAutoRetryCommitDelayMs: clampNumber(settings.protocolProxyAutoRetryCommitDelayMs ?? 1000, 0, 10000),
-    protocolProxyAutoRetryIntervalSeconds: clampNumber(settings.protocolProxyAutoRetryIntervalSeconds ?? 2, 0, 30),
     protocolProxyAutoRetryStatusCodes: normalizeRetryStatusCodes(settings.protocolProxyAutoRetryStatusCodes),
     helperMaxRequestBodyMib: clampNumber(settings.helperMaxRequestBodyMib ?? 128, 32, 512),
-    // 未设置（null / 缺失）表示用后端默认 120；设置了就按后端同样的 120~3600 区间收口。
-    upstreamStreamHeaderTimeoutSecs:
-      typeof settings.upstreamStreamHeaderTimeoutSecs === "number"
-        ? clampNumber(settings.upstreamStreamHeaderTimeoutSecs, 120, 3600)
-        : null,
+    // 未设置（null / 缺失）沿用后端默认（流式 120 / 非流式 600）；0 表示关闭超时；正数按 120~86400 夹取。
+    upstreamStreamHeaderTimeoutSecs: normalizeUpstreamHeaderTimeoutSecs(settings.upstreamStreamHeaderTimeoutSecs),
     codexAppDreamSkinPaused: settings.codexAppDreamSkinPaused === true,
     codexAppDreamSkinThemeConfig: normalizeDreamSkinTheme(settings.codexAppDreamSkinThemeConfig),
     codexAppDreamSkinImagePath: (settings.codexAppDreamSkinImagePath || "").trim(),
@@ -854,6 +865,12 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
     relayProfiles: profiles,
     activeRelayId,
   });
+}
+
+export function webSearchSettingsValidationMessage(issue: WebSearchSettingsIssue | null): string | null {
+  if (issue === "apiKey") return t("启用 Web 搜索时需要填写 API Key 或环境变量名称。");
+  if (issue === "apiKeyEnv") return t("Web 搜索 API Key 环境变量名称只能包含字母、数字和下划线，且不能以数字开头。");
+  return null;
 }
 
 function normalizeStepwiseProtocol(value: StepwiseProtocol | undefined): StepwiseProtocol {

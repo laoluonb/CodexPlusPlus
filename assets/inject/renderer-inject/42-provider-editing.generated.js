@@ -126,11 +126,19 @@ var codexPlusProviderEditing = (() => {
     withGeneratedRelayFiles: () => withGeneratedRelayFiles
   });
 
+  // apps/codex-plus-manager/src/compat-toggle-options.ts
+  function imageCompressionForProtocol(mode, protocol) {
+    return mode === "history" && protocol && protocol !== "responses" ? false : mode ?? false;
+  }
+
   // scripts/provider-editing-i18n-shim.mjs
   function t(zh) {
-    return zh;
+    const translate = globalThis.__codexPlusTranslateText;
+    return typeof translate === "function" ? translate(zh) : zh;
   }
   function tf(key, args) {
+    const translateTemplate = globalThis.__codexPlusTranslateTemplate;
+    if (typeof translateTemplate === "function") return translateTemplate(key, args);
     return String(key).replace(/\{(\d+)\}/g, (match, index) => {
       const value = args[Number(index)];
       return value === void 0 || value === null ? match : String(value);
@@ -187,27 +195,35 @@ var codexPlusProviderEditing = (() => {
   function profileHasModelRoutes(routes) {
     return (routes ?? []).some((route) => route.model.trim() !== "" && route.targetRelayId.trim() !== "");
   }
-  function profileRequiresLocalProxy(profile) {
-    if (profile.relayMode === "aggregate" || profile.aggregate) return true;
-    if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
-    if (profile.protocol !== "responses") return true;
-    if (profileHasModelRoutes(profile.modelRoutes)) return true;
-    if (profile.relayMode === "pureApi" && profile.noAuth) return true;
-    if (profile.webSearchHistoryCompat) return true;
-    if (profile.localCompactionPromptAtEnd === true) return true;
-    if (profile.stripImageGenerationTool === true) return true;
-    if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) return true;
-    if (profile.stripResponsesImageDetail === true) return true;
-    if (profile.stripResponsesOutputEncryptedContent === true) return true;
-    if (profile.imageCompress === true) return true;
-    if (profile.autoReviewModel?.trim()) return true;
-    if (profile.strictResponsesReasoning === true) return true;
+  function localProxyReasons(profile, legacyProxy = false) {
+    if (isAggregateRelayProfile(profile)) return ["聚合供应商"];
+    if (profile.relayMode === "official" && !profile.officialMixApiKey) return [];
+    const reasons = [];
+    if (legacyProxy) reasons.push("旧版独立代理");
+    if (profile.sessionProvider === "openai") reasons.push("OpenAI 会话身份");
+    if (profile.protocol !== "responses") reasons.push("协议转换");
+    if (profileHasModelRoutes(profile.modelRoutes)) reasons.push("模型路由");
+    if (profile.relayMode === "pureApi" && profile.noAuth) reasons.push("免 Key 转发");
+    if (profile.webSearchHistoryCompat) reasons.push("联网搜索历史兼容");
+    if (profile.localCompactionPromptAtEnd === true) reasons.push("压缩提示词后置");
+    if (profile.stripImageGenerationTool === true) reasons.push("移除生图工具");
+    if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) reasons.push("纯 API 原生生图");
+    if (profile.stripResponsesImageDetail === true) reasons.push("移除图片 detail");
+    if (profile.stripResponsesOutputEncryptedContent === true) reasons.push("移除 encrypted_content");
+    if (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") reasons.push("大图压缩");
+    if (profile.zstdRequestCompression === true) reasons.push("Zstd 请求体压缩");
+    if (profile.autoReviewModel?.trim()) reasons.push("自动审批模型");
+    if (profile.strictResponsesReasoning === true) reasons.push("严格推理兼容");
+    if (!profile.modelMetadata?.includes("codex_plus_reasoning_parameters")) return reasons;
     try {
       const metadata = JSON.parse(profile.modelMetadata || "{}");
-      if (Object.values(metadata).some((entry) => entry?.codex_plus_reasoning_parameters === "omit" || entry?.codex_plus_reasoning_parameters === "passthrough")) return true;
+      if (Object.values(metadata).some((entry) => entry?.codex_plus_reasoning_parameters === "omit" || entry?.codex_plus_reasoning_parameters === "passthrough")) reasons.push("逐模型推理参数");
     } catch {
     }
-    return false;
+    return reasons;
+  }
+  function profileRequiresLocalProxy(profile) {
+    return localProxyReasons(profile).length > 0;
   }
   function isAggregateRelayProfile(profile) {
     return isAggregateProfile(profile);
@@ -337,7 +353,10 @@ var codexPlusProviderEditing = (() => {
     return profile.stripResponsesOutputEncryptedContent === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
   function imageCompressEnabled(profile) {
-    return profile.imageCompress === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+    return (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function zstdRequestCompressionEnabled(profile) {
+    return profile.zstdRequestCompression === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
   function pureApiImageGenerationEnabled(profile) {
     return profile.pureApiImageGeneration === true && profile.relayMode === "pureApi";
@@ -487,7 +506,7 @@ var codexPlusProviderEditing = (() => {
   function buildRelayConfigToml(profile, options) {
     const searchHistoryCompat = profile.webSearchHistoryCompat === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
     const localCompaction = profile.localCompactionPromptAtEnd === true && (profile.protocol === "responses" || profile.protocol === "chatCompletions") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-    const baseUrl = profile.protocol !== "responses" || independentProxyEnabled(profile) || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || stripResponsesOutputEncryptedContentEnabled(profile) || imageCompressEnabled(profile) || pureApiImageGenerationEnabled(profile) ? PROTOCOL_PROXY_BASE_URL : profile.baseUrl.trim();
+    const baseUrl = profile.protocol !== "responses" || independentProxyEnabled(profile) || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || stripResponsesOutputEncryptedContentEnabled(profile) || imageCompressEnabled(profile) || zstdRequestCompressionEnabled(profile) || pureApiImageGenerationEnabled(profile) ? PROTOCOL_PROXY_BASE_URL : profile.baseUrl.trim();
     const apiKey = profile.apiKey.trim();
     const sessionProvider = normalizeRelaySessionProvider(profile.sessionProvider);
     const rootLines = [
@@ -617,10 +636,10 @@ var codexPlusProviderEditing = (() => {
     if ("upstreamBaseUrl" in patch) {
       next.baseUrl = patch.upstreamBaseUrl || "";
     }
-    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "stripResponsesOutputEncryptedContent" in patch || "imageCompress" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
+    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "stripResponsesOutputEncryptedContent" in patch || "imageCompress" in patch || "zstdRequestCompression" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
       const searchHistoryCompat = next.webSearchHistoryCompat === true && next.protocol === "responses" && next.relayMode !== "aggregate" && (next.relayMode !== "official" || next.officialMixApiKey);
       const localCompaction = next.localCompactionPromptAtEnd === true && (next.protocol === "responses" || next.protocol === "chatCompletions") && next.relayMode !== "aggregate" && (next.relayMode !== "official" || next.officialMixApiKey);
-      const baseUrlForConfig = next.protocol !== "responses" || independentProxyEnabled(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0 || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(next) || stripImageGenerationToolEnabled(next) || stripResponsesImageDetailEnabled(next) || stripResponsesOutputEncryptedContentEnabled(next) || imageCompressEnabled(next) || pureApiImageGenerationEnabled(next) ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
+      const baseUrlForConfig = next.protocol !== "responses" || independentProxyEnabled(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0 || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(next) || stripImageGenerationToolEnabled(next) || stripResponsesImageDetailEnabled(next) || stripResponsesOutputEncryptedContentEnabled(next) || imageCompressEnabled(next) || zstdRequestCompressionEnabled(next) || pureApiImageGenerationEnabled(next) ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
       next.configContents = setCodexProviderStringKey(next.configContents, "base_url", baseUrlForConfig, {
         requiresOpenAiAuth: next.relayMode !== "pureApi"
       });
@@ -1165,7 +1184,12 @@ ${key} = ${value}`]);
         })),
         defaultRelayId: aggregate.defaultRelayId ?? "",
         syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
-        autoReviewRelayId: aggregate.autoReviewRelayId ?? ""
+        autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+        memoryRelayId: aggregate.memoryRelayId ?? "",
+        memoryExtractModel: aggregate.memoryExtractModel ?? "",
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+        titleRelayId: aggregate.titleRelayId ?? "",
+        titleModel: aggregate.titleModel ?? ""
       };
     });
   }
@@ -1218,6 +1242,8 @@ ${key} = ${value}`]);
       vlmModel: "",
       vlmBaseUrl: "",
       imageCompress: false,
+      zstdRequestCompression: false,
+      compactionModel: "",
       userAgent: "",
       customHeaders: [],
       sub2apiEnabled: false,
@@ -1263,6 +1289,8 @@ ${key} = ${value}`]);
         vlmModel: "",
         vlmBaseUrl: "",
         imageCompress: false,
+        zstdRequestCompression: false,
+        compactionModel: "",
         userAgent: "",
         customHeaders: [],
         sub2apiEnabled: false,
@@ -1474,6 +1502,17 @@ ${key} = ${value}`]);
       aggregate?.autoReviewRelayId,
       new Set(members.map((member) => member.profileId))
     );
+    const memoryRelayId = normalizeAggregateDefaultRelayId(
+      aggregate?.memoryRelayId,
+      new Set(members.map((member) => member.profileId))
+    );
+    const memoryExtractModel = memoryRelayId ? (aggregate?.memoryExtractModel ?? "").trim() : "";
+    const memoryConsolidationModel = memoryRelayId ? (aggregate?.memoryConsolidationModel ?? "").trim() : "";
+    const titleRelayId = normalizeAggregateDefaultRelayId(
+      aggregate?.titleRelayId,
+      new Set(members.map((member) => member.profileId))
+    );
+    const titleModel = titleRelayId ? (aggregate?.titleModel ?? "").trim() : "";
     return {
       strategy: modelAggregationEnabled ? "failover" : strategy,
       modelAggregationEnabled,
@@ -1481,7 +1520,12 @@ ${key} = ${value}`]);
       routes,
       defaultRelayId,
       syncDefaultMemberLogin: aggregate?.syncDefaultMemberLogin === true,
-      autoReviewRelayId
+      autoReviewRelayId,
+      memoryRelayId,
+      memoryExtractModel,
+      memoryConsolidationModel,
+      titleRelayId,
+      titleModel
     };
   }
   function clampAggregateWeight(value) {
@@ -1631,7 +1675,12 @@ ${key} = ${value}`]);
         routes: normalizeAggregateRoutes(aggregate.routes ?? []),
         defaultRelayId: aggregate.defaultRelayId ?? "",
         syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
-        autoReviewRelayId: aggregate.autoReviewRelayId ?? ""
+        autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+        memoryRelayId: aggregate.memoryRelayId ?? "",
+        memoryExtractModel: aggregate.memoryExtractModel ?? "",
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+        titleRelayId: aggregate.titleRelayId ?? "",
+        titleModel: aggregate.titleModel ?? ""
       }
     };
   }
@@ -1712,7 +1761,9 @@ ${key} = ${value}`]);
       stripImageGenerationTool: profile.stripImageGenerationTool === true,
       stripResponsesImageDetail: profile.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: profile.stripResponsesOutputEncryptedContent === true,
-      imageCompress: profile.imageCompress === true,
+      imageCompress: imageCompressionForProtocol(profile.imageCompress, profile.protocol),
+      zstdRequestCompression: profile.zstdRequestCompression === true,
+      compactionModel: profile.compactionModel?.trim() || "",
       disableToolSearch: profile.disableToolSearch === true,
       pureApiImageGeneration: profile.pureApiImageGeneration === true,
       anthropicAuthHeader: normalizeAnthropicAuthHeader(profile.anthropicAuthHeader),
@@ -1748,6 +1799,7 @@ ${key} = ${value}`]);
     agentModels: () => agentModels,
     agentName: () => agentName,
     agentPoolProviders: () => agentPoolProviders,
+    allGroups: () => allGroups,
     appendGroupMembers: () => appendGroupMembers,
     averageDuration: () => averageDuration,
     axisLabelIndexes: () => axisLabelIndexes,
@@ -1756,6 +1808,7 @@ ${key} = ${value}`]);
     blankBinding: () => blankBinding,
     cacheHitRate: () => cacheHitRate,
     canReorderGroupMembers: () => canReorderGroupMembers,
+    codexWebsocketPresentation: () => codexWebsocketPresentation,
     compactionNote: () => compactionNote,
     connectedAgents: () => connectedAgents,
     costText: () => costText,
@@ -1784,23 +1837,30 @@ ${key} = ${value}`]);
     groupModeDescription: () => groupModeDescription,
     groupModeLabel: () => groupModeLabel,
     groupModelId: () => groupModelId,
+    groupOwner: () => groupOwner,
+    groupShareConflict: () => groupShareConflict,
     groupStickyDescription: () => groupStickyDescription,
     groupStickyLabel: () => groupStickyLabel,
+    groupsForAgent: () => groupsForAgent,
     imageModelLabel: () => imageModelLabel,
     importCandidates: () => importCandidates,
     isDirectProxy: () => isDirectProxy,
     isFavoriteModel: () => isFavoriteModel,
     isPattern: () => isPattern,
+    isVsCodeChat: () => isVsCodeChat,
     keyLabel: () => keyLabel,
     maskAccountName: () => maskAccountName,
     maskAccountText: () => maskAccountText,
+    matchesGatewayAgent: () => matchesGatewayAgent,
     memberLabel: () => memberLabel,
     memberStatus: () => memberStatus,
     memberTarget: () => memberTarget,
+    memoryTargetFromPicker: () => memoryTargetFromPicker,
     modelDispatch: () => modelDispatch,
     modelDisplay: () => modelDisplay,
     modelRoutable: () => modelRoutable,
     niceCeiling: () => niceCeiling,
+    orderGatewayAgents: () => orderGatewayAgents,
     orderGroupMembers: () => orderGroupMembers,
     ownPickerSection: () => ownPickerSection,
     parseCompactionNote: () => parseCompactionNote,
@@ -1809,6 +1869,8 @@ ${key} = ${value}`]);
     parseKeyLimit: () => parseKeyLimit,
     parseWeight: () => parseWeight,
     patternMatches: () => patternMatches,
+    payloadForAgent: () => payloadForAgent,
+    payloadForGroupEditor: () => payloadForGroupEditor,
     pendingImportCount: () => pendingImportCount,
     pendingImports: () => pendingImports,
     pickerSections: () => pickerSections,
@@ -1818,6 +1880,7 @@ ${key} = ${value}`]);
     prettyModelName: () => prettyModelName,
     priceFromDraft: () => priceFromDraft,
     protocolLabel: () => protocolLabel,
+    providerDisplayName: () => providerDisplayName,
     providerDraftFromEntry: () => providerDraftFromEntry,
     providerDraftFromPreset: () => providerDraftFromPreset,
     providerEnabled: () => providerEnabled,
@@ -1834,6 +1897,7 @@ ${key} = ${value}`]);
     relayFilterArgs: () => relayFilterArgs,
     relayFilterFromFocus: () => relayFilterFromFocus,
     rememberAgentNames: () => rememberAgentNames,
+    rememberGatewayAgentOrder: () => rememberGatewayAgentOrder,
     routeNarrative: () => routeNarrative,
     servingProviders: () => servingProviders,
     shortDate: () => shortDate,
@@ -1843,11 +1907,13 @@ ${key} = ${value}`]);
     slugify: () => slugify,
     speedOf: () => speedOf,
     splitModels: () => splitModels,
+    strictTargetAvailable: () => strictTargetAvailable,
     subscriptionBlockReason: () => subscriptionBlockReason,
+    toGatewayPreset: () => toGatewayPreset,
     toggleFavoriteModel: () => toggleFavoriteModel,
     unlistedModels: () => unlistedModels,
     usageDayStats: () => usageDayStats,
-    usageRangeStart: () => usageRangeStart,
+    usageRangeBounds: () => usageRangeBounds,
     validateDraft: () => validateDraft,
     validateProviderDraft: () => validateProviderDraft,
     visibleOwnModels: () => visibleOwnModels
@@ -2179,6 +2245,18 @@ ${key} = ${value}`]);
     const found = list.find((key) => key.id === keyId) ?? (keyId === "primary" && list.length === 1 ? list[0] : void 0);
     return found ? found.name?.trim() || found.masked : keyId;
   }
+  function groupShareConflict(views, owner, id, name, targets) {
+    for (const view of views) {
+      if (view.agent !== owner && !targets.includes(view.agent)) continue;
+      for (const group of view.groups) {
+        if (id && group.id === id && (view.agent === owner || view.sharedFrom?.[id] === owner)) continue;
+        if (view.agent === owner && !targets.length && !group.sharedWith?.length) continue;
+        if (id && group.id.toLowerCase() === id.toLowerCase() || group.name.trim().toLowerCase() === name.trim().toLowerCase()) {
+          return { agent: view.name, group };
+        }
+      }
+    }
+  }
   function canReorderGroupMembers({ mode, members }) {
     return (mode === "inOrder" || mode === "rotate") && members.length > 1;
   }
@@ -2212,6 +2290,112 @@ ${count + 1}`;
     }
     return ordered;
   }
+  function matchesGatewayAgent(agent, text) {
+    const normalize = (value) => value.toLowerCase().replace(/[\s._-]+/g, "");
+    const query = normalize(text);
+    return !query || normalize(agent.agent).includes(query) || normalize(agent.name).includes(query);
+  }
+  function codexWebsocketPresentation(gatewayEnabled, status, relayProfilesEnabled) {
+    const state = !gatewayEnabled ? "off" : status ? status.effectiveState : "legacyEnabled";
+    switch (state) {
+      case "off":
+        return {
+          badgeLabel: null,
+          badgeTone: "neutral",
+          detail: "Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "legacyEnabled":
+        return {
+          badgeLabel: "网关已开启",
+          badgeTone: "neutral",
+          detail: "Codex 与 Codex++ 之间已开启 WebSocket 长连接。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "notConnected":
+        return {
+          badgeLabel: "网关已开启",
+          badgeTone: "neutral",
+          detail: "网关已开启 WebSocket 支持，但 Codex 尚未接入本地网关；接入后再重启或重新加载 Codex 会话即可生效。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "ready":
+        return {
+          badgeLabel: "配置已生效",
+          badgeTone: "ok",
+          detail: "本地网关与 Codex 配置均已启用 WebSocket。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "missingConfig": {
+        const blockedByRelaySwitch = relayProfilesEnabled === false;
+        const canSync = Boolean(status?.canSyncConfig) && !blockedByRelaySwitch;
+        return {
+          badgeLabel: "未写入配置",
+          badgeTone: "warn",
+          detail: "~/.codex/config.toml 的 [model_providers.custom] 缺少 supports_websockets = true，同步到 custom 的历史会话或非登录模式会继续走 HTTP POST。",
+          summaryAlert: true,
+          canSync,
+          syncButtonLabel: canSync ? "写入 Codex 配置" : null,
+          blockedByRelaySwitch
+        };
+      }
+      case "explicitlyDisabled": {
+        const blockedByRelaySwitch = relayProfilesEnabled === false;
+        const canSync = Boolean(status?.canSyncConfig) && !blockedByRelaySwitch;
+        return {
+          badgeLabel: "配置已禁用",
+          badgeTone: "warn",
+          detail: "~/.codex/config.toml 的 [model_providers.custom] 中显式设置了 supports_websockets = false，Codex 会继续走 HTTP POST（保留用户选择）。",
+          summaryAlert: true,
+          canSync,
+          syncButtonLabel: canSync ? "改为启用并同步" : null,
+          blockedByRelaySwitch
+        };
+      }
+      case "blockedMixedProtocol":
+        return {
+          badgeLabel: "协议池受限",
+          badgeTone: "warn",
+          detail: "当前供应商池包含非 Responses（Chat Completions / Anthropic）协议，WebSocket 握手会回退 426 走 HTTP。",
+          summaryAlert: true,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "upstreamHttpFallback":
+        return {
+          badgeLabel: "已回退 HTTP",
+          badgeTone: "warn",
+          detail: "近期上游拒绝了 WebSocket，当前处于 30 分钟 HTTP 回退窗口。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "unreadableConfig":
+        return {
+          badgeLabel: "配置无法读取",
+          badgeTone: "warn",
+          detail: "无法读取或解析 ~/.codex/config.toml，请手动检查 [model_providers.custom] 的 supports_websockets = true。",
+          summaryAlert: true,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+    }
+  }
   function imageModelLabel(model, vendorPicks) {
     return vendorPicks ? "GPT Image" : model;
   }
@@ -2241,8 +2425,15 @@ ${count + 1}`;
       titleModel: source.titleModel ?? "",
       compactionModel: source.compactionModel ?? "",
       compactionReasoningEffort: source.compactionReasoningEffort ?? "",
+      memoryExtractModel: source.memoryExtractModel ?? "",
+      memoryExtractTarget: source.memoryExtractTarget,
+      memoryConsolidationModel: source.memoryConsolidationModel ?? "",
+      memoryConsolidationTarget: source.memoryConsolidationTarget,
       contextWindow: source.contextWindow ? String(source.contextWindow) : "",
       claudeEnableEffort: source.claudeEnableEffort,
+      claudeModelPicker: source.claudeModelPicker === true,
+      claudeAutoModeModel: source.claudeAutoModeModel ?? "",
+      claudeAutoModeTarget: source.claudeAutoModeTarget,
       poolExclude: [...source.poolExclude ?? []],
       autoJoinProviders: source.autoJoinProviders !== false
     };
@@ -2336,13 +2527,57 @@ ${count + 1}`;
       titleModel: draft.titleModel.trim(),
       compactionModel: draft.compactionModel.trim(),
       compactionReasoningEffort: draft.compactionReasoningEffort.trim(),
+      memoryExtractModel: draft.memoryExtractModel.trim(),
+      memoryExtractTarget: draft.memoryExtractTarget,
+      memoryConsolidationModel: draft.memoryConsolidationModel.trim(),
+      memoryConsolidationTarget: draft.memoryConsolidationTarget,
       contextWindow: window && Number.isFinite(window) ? window : null,
       claudeEnableEffort: draft.claudeEnableEffort,
+      claudeModelPicker: draft.claudeModelPicker,
+      claudeAutoModeModel: draft.claudeAutoModeModel.trim(),
+      claudeAutoModeTarget: draft.claudeAutoModeTarget,
       poolExclude: [...draft.poolExclude],
       autoJoinProviders: draft.autoJoinProviders
     };
   }
   var GROUP_MODEL_PREFIX = "group/";
+  function isVsCodeChat(agent) {
+    return agent === "vscode" || agent === "vscode-insiders";
+  }
+  function groupOwner(agent) {
+    return agent === "claude-desktop-local" ? "claude-desktop" : agent;
+  }
+  function groupsForAgent(payload, agent) {
+    const owner = groupOwner(agent);
+    return payload?.agentGroups?.find((view) => view.agent === owner)?.groups ?? payload?.groups ?? [];
+  }
+  var agentPayloads = /* @__PURE__ */ new WeakMap();
+  function payloadForAgent(payload, agent) {
+    if (!payload) return payload;
+    const groups = groupsForAgent(payload, agent);
+    if (groups === payload.groups) return payload;
+    let cache2 = agentPayloads.get(payload);
+    if (!cache2) agentPayloads.set(payload, cache2 = /* @__PURE__ */ new Map());
+    let scoped = cache2.get(agent);
+    if (!scoped) cache2.set(agent, scoped = { ...payload, groups });
+    return scoped;
+  }
+  function allGroups(payload) {
+    const seen = /* @__PURE__ */ new Set();
+    const groups = [];
+    for (const group of [...payload?.groups ?? [], ...(payload?.agentGroups ?? []).flatMap((view) => view.groups)]) {
+      if (seen.has(group.id)) continue;
+      seen.add(group.id);
+      groups.push(group);
+    }
+    return groups;
+  }
+  function payloadForGroupEditor(payload, agent) {
+    const scoped = payloadForAgent(payload, agent);
+    if (!scoped) return scoped;
+    const exclude = scoped.gateway.bindings[groupOwner(agent)]?.poolExclude ?? [];
+    return { ...scoped, pool: agentPoolProviders(scoped, exclude) };
+  }
   function groupModelId(id) {
     return `${GROUP_MODEL_PREFIX}${id}`;
   }
@@ -2391,6 +2626,25 @@ ${count + 1}`;
     if (disabledGroup(payload, model)) return false;
     const lower = model.trim().toLowerCase();
     return agentModels(payload, exclude).some((known) => known.toLowerCase() === lower) || qualifiedProvider(payload, model.trim(), exclude) !== null;
+  }
+  function memoryTargetFromPicker(item, previous) {
+    if (item.defaultModelSelection) {
+      const reselect = previous?.kind === "provider" && previous.providerRemoved;
+      return { kind: "provider", ...item.defaultModelSelection, ...reselect ? { reselect: true } : {} };
+    }
+    return { kind: item.model.startsWith(GROUP_MODEL_PREFIX) ? "group" : "auto" };
+  }
+  function strictTargetAvailable(payload, model, exclude, target) {
+    const slug = modelSlugFromRowName(model.trim());
+    if (!slug || !payload) return true;
+    if (target?.kind === "provider") {
+      const upstream = modelSlugFromRowName(target.upstreamModel);
+      return !target.providerRemoved && slug === `${target.providerId}/${upstream}` && servingProviders(payload, upstream, exclude).some((entry) => entry.id === target.providerId && (entry.source ?? "") === target.providerSource);
+    }
+    if (target?.kind === "group") {
+      return payload.groups.some((group) => !group.disabled && groupModelId(group.id).toLowerCase() === slug.toLowerCase() && group.members.length > 0);
+    }
+    return target?.kind === "auto" && servingProviders(payload, slug, exclude).length > 0;
   }
   function validateDraft(draft, payload, retainedModel, retainedSelection) {
     if (payload) {
@@ -2448,8 +2702,17 @@ ${count + 1}`;
   var GATEWAY_CLAUDE_PROVIDER_ID = "codex-plus-gateway";
   var GATEWAY_AGENT_NAMES = { claude: "Claude Code", grok: "Grok", codex: "Codex" };
   var BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok"];
+  var agentDisplayOrder = /* @__PURE__ */ new Map();
+  function rememberGatewayAgentOrder(ids) {
+    agentDisplayOrder = new Map(ids.map((id, index) => [id, index]));
+  }
+  function orderGatewayAgents(agents) {
+    if (!agentDisplayOrder.size) return agents;
+    const rank = (item) => ("enabled" in item ? item.enabled : item.connected) ? agentDisplayOrder.get(item.agent) ?? agentDisplayOrder.size : agentDisplayOrder.size + 1;
+    return [...agents].sort((a, b) => rank(a) - rank(b));
+  }
   function glanceAgents(agents) {
-    return (agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent));
+    return orderGatewayAgents((agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent)));
   }
   function agentName(agent) {
     return GATEWAY_AGENT_NAMES[agent] ?? agent;
@@ -2522,7 +2785,15 @@ ${count + 1}`;
   }
   function groupDisplayName(payload, model) {
     const key = model.trim().toLowerCase();
-    return payload?.groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
+    const found = (groups) => groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
+    return found(payload?.groups ?? []) ?? found(allGroups(payload));
+  }
+  function providerDisplayName(payload, relayId) {
+    const id = relayId?.trim();
+    if (!id) return void 0;
+    const provider = payload?.pool.find((entry) => entry.id === id);
+    if (provider?.account || provider?.source?.startsWith("login:")) return void 0;
+    return provider?.name?.trim() || void 0;
   }
   function modelDisplay(payload, model, exclude = [], selection) {
     const title = model.trim() || agentModels(payload, exclude)[0] || "";
@@ -2628,6 +2899,8 @@ ${count + 1}`;
   }
   function groupStickyLabel(sticky) {
     switch (sticky) {
+      case "sessionPersistent":
+        return "整个会话固定（重启保留）";
       case "session":
         return "整个会话固定";
       case "off":
@@ -2638,6 +2911,8 @@ ${count + 1}`;
   }
   function groupStickyDescription(sticky) {
     switch (sticky) {
+      case "sessionPersistent":
+        return "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。";
       case "session":
         return "同一会话一直先试上次回答的成员，它答不了才换，最省缓存。";
       case "off":
@@ -2805,7 +3080,7 @@ ${count + 1}`;
     const requested = groupDisplayName(payload, record.requestedModel || record.model) ?? (record.requestedModel || record.model);
     const plan = record.planned.map((member) => `${maskAccountName(member.relayName)}/${groupDisplayName(payload, member.model) ?? member.model}`).join(", ");
     if (record.groupId) {
-      const group = payload?.groups.find((item) => item.id === record.groupId);
+      const group = groupsForAgent(payload, agent).find((item) => item.id === record.groupId) ?? allGroups(payload).find((item) => item.id === record.groupId);
       lines.push({ tone: "muted", text: "{0} 请求 {1}，交给模型组「{2}」：{3}", args: [who, requested, group?.name ?? record.groupId, plan] });
       if (record.planned[0]) lines.push({ tone: "step", text: "{0} 排在第一个。", args: [maskAccountName(record.planned[0].relayName)] });
     } else {
@@ -2831,7 +3106,7 @@ ${count + 1}`;
     return lines;
   }
   function connectedAgents(payload) {
-    return (payload?.agents ?? []).filter((view) => view.enabled).map((view) => view.agent);
+    return orderGatewayAgents((payload?.agents ?? []).filter((view) => view.enabled)).map((view) => view.agent);
   }
   function modelDispatch(payload) {
     const connected = connectedAgents(payload);
@@ -2938,7 +3213,7 @@ ${count + 1}`;
       model: preset.model,
       modelList: preset.modelList ?? (preset.model ? [preset.model] : []),
       section,
-      apiKeyUrl: preset.apiKeyUrl
+      apiKeyUrl: preset.apiKeyUrl || preset.websiteUrl
     };
   }
   var SPONSORS = [{ id: "ugqai" }];
@@ -2973,7 +3248,7 @@ ${count + 1}`;
     const target = normalizeUrl(preset.baseUrl);
     return Boolean(payload?.pool.some((entry) => entry.source === `preset:${preset.key}` || normalizeUrl(entry.baseUrl) === target));
   }
-  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, disableToolSearch: false, multiAgent: "" };
+  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, localCompactionPromptAtEnd: false, multiAgent: "", compactionModel: "" };
   function providerDraftFromPreset(preset) {
     if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
     return {
@@ -3003,9 +3278,12 @@ ${count + 1}`;
       subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
       stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: entry.stripResponsesOutputEncryptedContent === true,
-      imageCompress: entry.imageCompress === true,
+      imageCompress: entry.imageCompress ?? false,
+      zstdRequestCompression: entry.zstdRequestCompression === true,
       disableToolSearch: entry.disableToolSearch === true,
+      localCompactionPromptAtEnd: entry.localCompactionPromptAtEnd === true,
       multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
+      compactionModel: entry.compactionModel?.trim() ?? "",
       customHeaders: providerHeaderRows(entry.customHeaders)
     };
   }
@@ -3024,9 +3302,12 @@ ${count + 1}`;
       ...draft.subscriptionPolicy !== void 0 ? { subscriptionPolicy: draft.subscriptionPolicy } : {},
       stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
-      imageCompress: draft.imageCompress === true,
+      imageCompress: imageCompressionForProtocol(draft.imageCompress, draft.protocol),
+      zstdRequestCompression: draft.zstdRequestCompression === true,
       disableToolSearch: draft.disableToolSearch === true,
+      localCompactionPromptAtEnd: draft.localCompactionPromptAtEnd === true,
       multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
+      compactionModel: draft.compactionModel?.trim() ?? "",
       ...draft.customHeaders !== void 0 ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}
     };
   }
@@ -3054,12 +3335,10 @@ ${count + 1}`;
     if (!draft.model.trim() && splitModels(draft.modelList).length === 0) return "至少填一个模型";
     return proxyAddressError(draft.proxy) ?? providerHeadersValidationMessage(draft.customHeaders ?? []);
   }
-  function usageRangeStart(range, now = /* @__PURE__ */ new Date()) {
-    const days = range === "today" ? 1 : range === "7d" ? 7 : range === "30d" ? 30 : 0;
-    if (!days) return void 0;
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    start.setDate(start.getDate() - (days - 1));
-    return start.getTime();
+  function usageRangeBounds(range, now = /* @__PURE__ */ new Date()) {
+    const days = { today: 1, yesterday: 2, "7d": 7, "30d": 30, all: 0 }[range];
+    const midnight = (offset) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).getTime();
+    return { sinceMs: days ? midnight(1 - days) : null, untilMs: range === "yesterday" ? midnight(0) : null };
   }
   function relayFilterFromFocus(focus) {
     if (focus.relayUnknown) return { id: "", label: focus.relayLabel || "", unknown: true };
@@ -3095,7 +3374,8 @@ ${count + 1}`;
     }
   }
   function formatMoney(amount, currency) {
-    return `${currencySymbol(currency)}${amount.toFixed(2)}`;
+    const formatted = Number.isFinite(amount) ? amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : amount.toFixed(2);
+    return `${currencySymbol(currency)}${formatted}`;
   }
   function cacheHitRate(counts) {
     return counts.inputTokens > 0 ? counts.cachedTokens / counts.inputTokens : null;
@@ -3384,6 +3664,7 @@ ${count + 1}`;
       endpoint_host_mismatch: "主机与本地服务配置不符",
       endpoint_port_mismatch: "端口与本地服务配置不符",
       endpoint_path_mismatch: "路径与本地服务配置不符",
+      workspace_backend_stale: "工作区仍指向已停用的虚拟账号服务，请重新接入后重启 Codex",
       selection_changed: "当前供应商或模型已改变",
       managed_config_changed: "托管配置已改变"
     };
@@ -3638,10 +3919,23 @@ ${count + 1}`;
   function upstreamUrl(profile) {
     return (profile.upstreamBaseUrl.trim() || profile.baseUrl.trim()).replace(/\/+$/, "");
   }
+  function isLoopbackBaseUrl(raw) {
+    const text = raw.trim();
+    if (!text) return false;
+    try {
+      const url = new URL(/^https?:\/\//i.test(text) ? text : `http://${text}`);
+      const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "0.0.0.0" || host.endsWith(".localhost");
+    } catch {
+      return false;
+    }
+  }
   function relayBillingProbeEligible(profile) {
     if (profile.relayMode === "aggregate" || profile.noAuth) return false;
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
-    return Boolean(upstreamUrl(profile) && activeApiKey(profile));
+    const url = upstreamUrl(profile);
+    if (!url || isLoopbackBaseUrl(url)) return false;
+    return Boolean(activeApiKey(profile));
   }
   function fingerprint(text) {
     let hash = 2166136261;
@@ -3656,7 +3950,7 @@ ${count + 1}`;
 ${activeApiKey(profile)}`)}`;
   }
   function relayBillingGatewayCacheKey(entry) {
-    if (entry.account || entry.official || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim()) return "";
+    if (entry.account || entry.official || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim() || isLoopbackBaseUrl(entry.baseUrl)) return "";
     const url = entry.baseUrl.trim().replace(/\/+$/, "");
     const access = entry.newapiAccess ? `
 ${entry.newapiAccess.masked}

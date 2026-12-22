@@ -166,7 +166,8 @@ impl Host for CodexPlusHost {
     }
 
     fn load_config(&self) -> Result<ClaudeLocalSettings> {
-        Ok(SettingsStore::default().load()?.claude_desktop_local)
+        let settings = SettingsStore::default().load()?;
+        Ok(localization_follows_feature_toggle(settings))
     }
 
     fn save_config(&self, config: &ClaudeLocalSettings) -> Result<()> {
@@ -175,7 +176,7 @@ impl Host for CodexPlusHost {
 
     /// 只读：不写绑定、不起网关。状态里报的是「交给 Claude 的那份列表」，不是网关全量。
     fn preview_upstream(&self, config: &ClaudeLocalSettings) -> Result<Upstream> {
-        let gateway = GatewayStore::default().load()?.with_extension_providers();
+        let gateway = desktop_view(GatewayStore::default().load()?.with_extension_providers());
         if available_models(&gateway).is_empty() {
             anyhow::bail!("共享供应商中还没有可用的聊天模型");
         }
@@ -201,7 +202,7 @@ impl Host for CodexPlusHost {
         let Ok(gateway) = GatewayStore::default().load() else {
             return Value::Null;
         };
-        let gateway = gateway.with_extension_providers();
+        let gateway = desktop_view(gateway.with_extension_providers());
         let models = available_models(&gateway);
         let binding = local_binding(&gateway, config).ok();
         let windows = binding
@@ -284,6 +285,12 @@ fn upstream_for(
 
 /// 「Agent 接入」页里 Claude Desktop 那一行的绑定 id（用户看得见、能「挑选」供应商的那份）。
 const DESKTOP_AGENT_ID: &str = "claude-desktop";
+
+/// 换成 Claude Desktop 的视角：路由组按 Agent 各自一份（#2972），完整功能模式和 3p 模式都用
+/// 用户在「Agent 接入」里看见的 `claude-desktop` 那份。只读。
+fn desktop_view(gateway: GatewaySettings) -> GatewaySettings {
+    gateway.into_agent_scope(&ToolId::Unknown(DESKTOP_AGENT_ID.into()))
+}
 
 /// 用户在「Agent 接入」的 Claude Desktop 行「挑选」里取消勾选的供应商（#3158）。
 ///
@@ -426,13 +433,13 @@ fn bind_gateway(
     config: &ClaudeLocalSettings,
 ) -> Result<(GatewaySettings, AgentBinding)> {
     let (_, binding) = store.update(|gateway| {
-        let view = gateway.clone().with_extension_providers();
+        let view = desktop_view(gateway.clone().with_extension_providers());
         let binding = local_binding(&view, config)?;
         gateway.bindings.insert(AGENT_ID.into(), binding.clone());
         Ok(binding)
     })?;
     // 不走 enable_binding：它会改 Desktop 的部署模式，原版本地服务只需要网关路由。
-    Ok((store.load()?.with_extension_providers(), binding))
+    Ok((desktop_view(store.load()?.with_extension_providers()), binding))
 }
 
 /// Claude 用哪个模型：`Agent 接入` 里那份绑定选过就用它；否则退回配置里的旧值；
@@ -492,6 +499,17 @@ fn local_binding(gateway: &GatewaySettings, config: &ClaudeLocalSettings) -> Res
     Ok(binding)
 }
 
+/// 「Chinese UI」只有一个开关：`claudeAppLocalization`（Claude Local Features 页的
+/// 界面汉化开关经 `claude_localization_set_localization` 写入）。完整功能模式的本地服务
+/// 此前读的是 `claudeDesktopLocal.localization`（默认 true，且没有独立开关），关掉
+/// Chinese UI 后本地服务仍按 zh-Hans 启动（#3798）。这里把开关同步给本地服务配置。
+fn localization_follows_feature_toggle(
+    mut settings: crate::settings::BackendSettings,
+) -> ClaudeLocalSettings {
+    settings.claude_desktop_local.localization = settings.claude_app_localization;
+    settings.claude_desktop_local
+}
+
 fn save_config(store: &SettingsStore, config: ClaudeLocalSettings) -> Result<()> {
     let mut settings = store.load()?;
     settings.claude_desktop_local = config;
@@ -511,7 +529,7 @@ fn launch_three_p(source: &Path, root: &Path, config: &ClaudeLocalSettings) -> R
     crate::resident_helper::ensure_resident_helper(port)?;
     let context = crate::gateway::apply::ApplyContext::default_paths(port);
     let agent = ToolId::Unknown(DESKTOP_AGENT_ID.into());
-    let gateway = context.gateway.load()?.with_extension_providers();
+    let gateway = desktop_view(context.gateway.load()?.with_extension_providers());
     let mut binding = gateway.binding(&agent).cloned().unwrap_or_default();
     // 这就是用户在「Agent 接入」里配的那份绑定：保留它「挑选」的供应商（#3158）。
     // 以前在这里清空 pool_exclude 再经 enable_binding 存回去，用户的勾选每启动一次就被抹掉一次。
@@ -525,7 +543,7 @@ fn launch_three_p(source: &Path, root: &Path, config: &ClaudeLocalSettings) -> R
         "请先在共享供应商中添加可用模型，并为 Claude 选择模型"
     );
     binding.model = default_model;
-    let gateway = crate::gateway::apply::enable_binding(&context, &agent, binding)?;
+    let gateway = desktop_view(crate::gateway::apply::enable_binding(&context, &agent, binding)?);
     let binding = gateway
         .binding(&agent)
         .context("Claude Desktop 本地服务配置缺失")?;
@@ -835,6 +853,18 @@ mod tests {
         assert_eq!(pick_context_tokens(None, None), None, "都没有就不设，交给 Claude Code");
         assert_eq!(pick_context_tokens(Some(0), Some(0)), None, "0 不是窗口");
         assert_eq!(pick_context_tokens(Some(0), Some(272_000)), Some(272_000));
+    }
+
+    #[test]
+    fn localization_toggle_drives_local_service_config() {
+        // Chinese UI 开关关闭时，本地服务也必须按原语言启动（#3798）。
+        let mut settings = crate::settings::BackendSettings::default();
+        settings.claude_app_localization = false;
+        let config = localization_follows_feature_toggle(settings.clone());
+        assert!(!config.localization, "关掉 Chinese UI 后本地服务不应再注入中文");
+        settings.claude_app_localization = true;
+        let config = localization_follows_feature_toggle(settings);
+        assert!(config.localization, "开着时本地服务保持中文界面");
     }
 
     #[test]

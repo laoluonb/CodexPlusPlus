@@ -1,9 +1,14 @@
 // 设置页：整体设置、关于与更新、Codex 设置与安装维护、网关共用服务设置。
+import { appConfirm } from "./app-dialog";
 import { invoke } from "@tauri-apps/api/core";
-import { Copy, Download, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload, X } from "lucide-react";
+import { Copy, Download, Info, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload, X } from "lucide-react";
 import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
+import { Label } from "@/components/ui/label";
+import { webSearchSettingsIssue, type WebSearchSettings } from "./web-search-settings";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { CodexWslSyncSection } from "./CodexWslSyncSection";
+import { CloudSyncPanel } from "./CloudSyncPanel";
 import { ConfigDoctorPanel } from "./ConfigDoctorPanel";
 import { Switch } from "./gateway-ui";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
@@ -12,9 +17,9 @@ import { diagnosticFacts, filterLogEntries, formatLogTime, parseLogText } from "
 import { TopbarActions } from "./TopbarActions";
 import { ReleaseNotes } from "./ReleaseNotes";
 import { Menu, MenuItem } from "./ManagementPages";
-import { t, tf } from "@/i18n";
+import { getLanguage, t, tf } from "@/i18n";
 import type { ThemePreference } from "./theme-mode";
-import { CxBadge, CxCard, CxEmpty, CxFilters, CxRow, CxSection } from "./cx-layout";
+import { CxBadge, CxCard, CxEmpty, CxFilters, CxRow, CxSection, CxStatusIcon } from "./cx-layout";
 import type {
   Actions,
   AutoTakeoverResult,
@@ -31,6 +36,7 @@ import type {
 } from "./app-types";
 import {
   APP_LOGO_URL,
+  webSearchSettingsValidationMessage,
   autoTakeoverView,
   enhancementPlatform,
   healthItems,
@@ -42,6 +48,13 @@ import {
   TaskProgressBox,
 } from "./app-shared";
 import { numberInputOnChange, numberInputOnCommit } from "./clamped-number-input";
+import {
+  isUpstreamHeaderTimeoutDisabled,
+  toggleUpstreamHeaderTimeoutDisabled,
+  UPSTREAM_HEADER_TIMEOUT_DEFAULT_SECS,
+  UPSTREAM_HEADER_TIMEOUT_MAX_SECS,
+  UPSTREAM_HEADER_TIMEOUT_MIN_SECS,
+} from "./upstream-header-timeout";
 import {
   normalizeHiddenSidebarAgents,
   toggleSidebarAgentHidden,
@@ -116,6 +129,14 @@ export function SharedServiceSettings({
   const health = healthItems(overview).filter((item) => item.title === t("协议转换") || item.title === t("调试连接状态"));
   const tone = (item: (typeof health)[number]) => (["running", "connected", "ok"].includes(item.status) ? "ok" : item.ok ? undefined : "warning");
   const sharedHint = t("本地服务和旧版本地协议代理共用这些设置");
+  const headerTimeoutDisabled = isUpstreamHeaderTimeoutDisabled(form.upstreamStreamHeaderTimeoutSecs);
+  const connectTimeoutDisabled = form.upstreamConnectTimeoutSecs === 0;
+  const timeoutPreset = form.upstreamStreamHeaderTimeoutSecs == null && form.upstreamConnectTimeoutSecs === 5 && form.upstreamStreamIdleTimeoutSecs === 300
+    ? "default" : form.upstreamStreamHeaderTimeoutSecs === 600 && form.upstreamConnectTimeoutSecs === 15 && form.upstreamStreamIdleTimeoutSecs === 600
+      ? "slow" : "custom";
+  const connectTimeoutDescription = connectTimeoutDisabled
+    ? t("协议代理和网关的模型请求 TCP/TLS 建连不设单独时限；等待上游响应头仍受上方设置约束。")
+    : tf("协议代理和网关的模型请求 TCP/TLS 建连超时为 {0} 秒；响应头等待上限可在上方单独设置。", [form.upstreamConnectTimeoutSecs]);
   const rows = (
     <>
       {health.map((item) => (
@@ -124,9 +145,9 @@ export function SharedServiceSettings({
         </CxRow>
       ))}
       <CxRow
-        detail={t("长上下文会话超过上限会报 413；调大会增加本地服务的内存占用。")}
+        detail={t("仅限制 Codex++ 本地代理；上游中转返回的 413 与此无关。调大会增加本地服务的内存占用。")}
         title={t("请求体上限")}
-        tooltip={t("默认 128 MiB，可填 32~512。长上下文会话（1M 窗口 + 截图历史）的请求体会超过旧的 32 MiB 硬上限并触发 413；调大后本地代理处理单次请求的内存占用也会增加。保存后立即对本地代理生效；环境变量 CODEX_PLUS_MAX_HTTP_BODY_BYTES（字节）优先于本设置。")}
+        tooltip={t("默认 128 MiB，可填 32~512。长上下文会话（1M 窗口 + 截图历史）的请求体会超过旧的 32 MiB 硬上限并触发 413；调大后本地代理处理单次请求的内存占用也会增加。保存后立即对本地代理生效；环境变量 CODEX_PLUS_MAX_HTTP_BODY_BYTES（字节）优先于本设置。此项只控制 Codex++ 本地代理，不影响上游中转自身的体积限制；若请求日志里是上游中转返回的 413，请在该供应商的「高级兼容选项」中开启「大图压缩」或「上游 Zstd 请求体压缩」，或在 Codex 中执行 /compact。")}
       >
         <ClampedUnitNumberInput
           ariaLabel={t("请求体上限")}
@@ -138,18 +159,84 @@ export function SharedServiceSettings({
           value={form.helperMaxRequestBodyMib}
         />
       </CxRow>
+      <CxRow title={t("超时预设")} detail={t("仅调整建连、响应头和流式空闲时间，不改变重试次数。下方可单独修改。")}>
+        <AppSelect size="sm" ariaLabel={t("超时预设")} value={timeoutPreset}
+          options={[
+            { value: "default", label: t("默认"), hint: t("建连 5 秒，响应头按请求类型，流式空闲 300 秒") },
+            { value: "slow", label: t("慢网络"), hint: t("建连 15 秒，响应头和流式空闲 600 秒") },
+            ...(timeoutPreset === "custom" ? [{ value: "custom", label: t("自定义") }] : []),
+          ]}
+          onChange={(value) => {
+            if (value === "custom") return;
+            const slow = value === "slow";
+            onFormChange({ ...form, upstreamConnectTimeoutSecs: slow ? 15 : 5,
+              upstreamStreamHeaderTimeoutSecs: slow ? 600 : null, upstreamStreamIdleTimeoutSecs: slow ? 600 : 300 });
+          }} />
+      </CxRow>
       <CxRow
-        detail={t("默认 120 秒；首字经常超过 120s 的上游（长推理模型、慢中转）可调到 300~600，超时仍会先换其他供应商。保存后立即对本地代理生效。")}
-        title={t("上游首字等待上限")}
-        tooltip={t("流式请求等上游返回响应头的上限，超时后网关报 502。下限 120 秒（兜底真正卡死的连接），上限 3600 秒。")}
+        detail={headerTimeoutDisabled
+          ? connectTimeoutDisabled
+            ? t("已关闭流式与非流式模型请求的响应头等待上限，也未设置单独的建连时限。")
+            : tf("已关闭流式与非流式模型请求的响应头等待上限；仍保留模型请求 {0} 秒 TCP/TLS 建连超时。", [form.upstreamConnectTimeoutSecs])
+          : t("关闭后不再限制流式与非流式模型请求等待上游响应头的时长；默认开启限制（流式 120 秒、非流式与压缩 600 秒）以支持自动换家。")}
+        title={t("关闭模型响应头超时")}
+        tooltip={connectTimeoutDisabled
+          ? t("开启后等价于在 settings.json 中将 upstreamStreamHeaderTimeoutSecs 设为 0：对流式、非流式、压缩及图片模型请求不再施加响应头等待超时。建连阶段也未单独设时限。关闭后恢复内置默认或下方自定义秒数。")
+          : tf("开启后等价于在 settings.json 中将 upstreamStreamHeaderTimeoutSecs 设为 0：对流式、非流式、压缩及图片模型请求不再施加响应头等待超时；仍保留协议代理和网关模型请求 {0} 秒 TCP/TLS 建连超时。关闭后恢复内置默认或下方自定义秒数。", [form.upstreamConnectTimeoutSecs])}
+      >
+        <Switch
+          label={t("关闭模型响应头超时")}
+          on={headerTimeoutDisabled}
+          onToggle={() => onFormChange({
+            ...form,
+            upstreamStreamHeaderTimeoutSecs: toggleUpstreamHeaderTimeoutDisabled(form.upstreamStreamHeaderTimeoutSecs),
+          })}
+        />
+      </CxRow>
+      {!headerTimeoutDisabled ? (
+        <CxRow
+          detail={t("未修改时沿用内置默认（流式 120 秒、非流式与压缩 600 秒）；设为 120~86400 秒后同时覆盖流式与非流式模型请求，超时仍会先换其他供应商。保存后立即对本地代理生效。")}
+          title={t("上游首字等待上限")}
+          tooltip={connectTimeoutDisabled
+            ? t("模型请求等上游返回响应头的上限（对应 settings.json 的 upstreamStreamHeaderTimeoutSecs），超时后网关报 502。未设置（null）沿用内置默认；填 0 或开启上方开关可关闭超时；正数允许 120~86400 秒。建连阶段也未单独设时限。")
+            : tf("模型请求等上游返回响应头的上限（对应 settings.json 的 upstreamStreamHeaderTimeoutSecs），超时后网关报 502。未设置（null）沿用内置默认；填 0 或开启上方开关可关闭超时；正数允许 120~86400 秒。协议代理和网关的模型请求 TCP/TLS 建连超时为 {0} 秒，可在本页单独调整。", [form.upstreamConnectTimeoutSecs])}
+        >
+          <ClampedUnitNumberInput
+            ariaLabel={t("上游首字等待上限")}
+            max={UPSTREAM_HEADER_TIMEOUT_MAX_SECS}
+            min={UPSTREAM_HEADER_TIMEOUT_MIN_SECS}
+            onCommit={(next) => onFormChange({ ...form, upstreamStreamHeaderTimeoutSecs: next })}
+            unit={t("秒")}
+            value={form.upstreamStreamHeaderTimeoutSecs ?? UPSTREAM_HEADER_TIMEOUT_DEFAULT_SECS}
+          />
+        </CxRow>
+      ) : null}
+      <CxRow
+        detail={connectTimeoutDescription}
+        title={t("上游建连超时")}
+        tooltip={t("协议代理和网关转发模型请求时的 TCP/TLS 建连超时（对应 settings.json 的 upstreamConnectTimeoutSecs），默认 5 秒，允许 0~300 秒；0 表示不单独限制建连阶段。超时会由本地代理处理，并可能触发其他供应商接手；不影响模型列表、余额等供应商辅助请求。")}
       >
         <ClampedUnitNumberInput
-          ariaLabel={t("上游首字等待上限")}
-          max={3600}
-          min={120}
-          onCommit={(next) => onFormChange({ ...form, upstreamStreamHeaderTimeoutSecs: next })}
+          ariaLabel={t("上游建连超时")}
+          max={300}
+          min={0}
+          onCommit={(next) => onFormChange({ ...form, upstreamConnectTimeoutSecs: next })}
           unit={t("秒")}
-          value={form.upstreamStreamHeaderTimeoutSecs ?? 120}
+          value={form.upstreamConnectTimeoutSecs}
+        />
+      </CxRow>
+      <CxRow
+        detail={t("等待流式响应的下一个数据块；超时后由网关按上游错误处理。默认 300 秒，可设为 30~3600 秒。")}
+        title={t("流式响应空闲超时")}
+        tooltip={t("流式响应相邻数据块之间允许等待的最长时间（对应 settings.json 的 upstreamStreamIdleTimeoutSecs），默认 300 秒，允许 30~3600 秒。此项只管响应头返回后的流式传输阶段。")}
+      >
+        <ClampedUnitNumberInput
+          ariaLabel={t("流式响应空闲超时")}
+          max={3600}
+          min={30}
+          onCommit={(next) => onFormChange({ ...form, upstreamStreamIdleTimeoutSecs: next })}
+          unit={t("秒")}
+          value={form.upstreamStreamIdleTimeoutSecs}
         />
       </CxRow>
     </>
@@ -196,11 +283,11 @@ export function RequestRetrySettings({
   const retry = form.protocolProxyAutoRetry;
   const retryModeLabel = form.protocolProxyAutoRetryMode === "buffered" ? t("整段缓冲") : form.protocolProxyAutoRetryMode === "streaming-legacy" ? t("流式（旧行为）") : t("流式（推荐）");
   return (
-    <CxSection title={<span title={t("本地服务和旧版本地协议代理共用这些设置")}>{t("请求避震")}</span>}>
+    <CxSection title={<span title={t("本地服务和旧版本地协议代理共用这些设置")}>{t("失败自动重试（请求避震）")}</span>}>
       <CxCard>
         <CxRow
           detail={retry
-            ? t("上游返回所选状态码或在流里报过载时，由 Codex++ 在本地退避后重发当前这个模型，用尽后再把错误交给 Agent。")
+            ? tf("上游返回所选状态码或在流里报过载时，由 Codex++ 在本地退避后重发当前这个模型；次数用尽或累计等待达到 {0} 秒后把错误交给 Agent。", [form.protocolProxyAutoRetryTotalWaitSeconds])
             : t("默认关闭：上游出错时由 Codex 自己重试（request_max_retries / stream_max_retries）或直接报错。")}
           title={t("启用请求避震")}
           tooltip={t("开启后，经本地服务和旧版本地协议代理的请求遇到所选 HTTP 状态码、或 200 之后在流里报过载时，Codex++ 先在本地退避，再对同一个供应商的同一个模型重发；有 Retry-After 时取它和退避间隔里较长的那个。上游明说额度耗尽或登录失效、要求等待超过 30 秒、这个模型或 Key 已在冷却时不重试；聚合里还有别的候选时先换候选，最后一个才在本地退避。这是在 Codex 自己的重试之外又加的一层：重试用尽后 Codex 还会按 request_max_retries / stream_max_retries 再试，两层次数相乘。开启时建议把 Codex 的这两项保持默认或调低。")}
@@ -212,10 +299,21 @@ export function RequestRetrySettings({
             <summary>
               {t("重试参数")}
               <span className="cx-set-summary-hint">
-                {[tf("最多 {0} 次", [form.protocolProxyAutoRetryMaxAttempts]), tf("间隔 {0} 秒", [form.protocolProxyAutoRetryIntervalSeconds]), retryModeLabel].join(" · ")}
+                {[form.protocolProxyAutoRetryMaxAttempts === 0
+                  ? t("不限次数")
+                  : tf("最多 {0} 次", [form.protocolProxyAutoRetryMaxAttempts]),
+                tf("累计等待上限 {0} 秒", [form.protocolProxyAutoRetryTotalWaitSeconds]),
+                tf("间隔 {0} 秒", [form.protocolProxyAutoRetryIntervalSeconds]),
+                retryModeLabel].join(" · ")}
               </span>
             </summary>
-            <CxRow detail={t("0–20 次；次数用尽后把错误交给 Agent。")} title={t("最多自动重试次数")}>
+            <CxRow
+              detail={form.protocolProxyAutoRetryMaxAttempts === 0
+                ? t("不限制次数；仍受累计等待上限、可重试错误分类和取消操作约束。")
+                : t("最多 20 次；次数用尽后把错误交给 Agent。")}
+              title={t("最多自动重试次数")}
+              tooltip={t("0 表示不限制重试次数。重试仍遵循指数退避、随机抖动、Retry-After、可重试错误分类和用户取消；累计退避等待达到下方上限后会停止。")}
+            >
               <ClampedUnitNumberInput
                 ariaLabel={t("最多自动重试次数")}
                 max={20}
@@ -225,7 +323,21 @@ export function RequestRetrySettings({
                 value={form.protocolProxyAutoRetryMaxAttempts}
               />
             </CxRow>
-            <CxRow detail={t("之后按 2 倍退避，单次最长 30 秒；Retry-After 更长时按它等，超过 30 秒就不重试。")} title={t("首次重试间隔")}>
+            <CxRow
+              detail={t("只累计重试之间的退避等待，不含每次上游请求耗时；达到上限后把错误交给 Agent。范围 1～3600 秒。")}
+              title={t("累计退避等待上限")}
+              tooltip={t("累计计算代理每次重试前的退避等待（包括 Retry-After），不计算请求上游本身的耗时。设置范围为 1～3600 秒。")}
+            >
+              <ClampedUnitNumberInput
+                ariaLabel={t("累计退避等待上限")}
+                max={3600}
+                min={1}
+                onCommit={(next) => onFormChange({ ...form, protocolProxyAutoRetryTotalWaitSeconds: next })}
+                unit={t("秒")}
+                value={form.protocolProxyAutoRetryTotalWaitSeconds}
+              />
+            </CxRow>
+            <CxRow detail={t("之后按 2 倍指数退避并加入 50%~100% 随机抖动，单次最长 30 秒；Retry-After 更长时按它等，超过 30 秒就不重试。")} title={t("首次重试间隔")}>
               <ClampedUnitNumberInput
                 ariaLabel={t("首次重试间隔")}
                 max={30}
@@ -320,8 +432,57 @@ export function RequestRetrySettings({
             </div>
           </details>
         ) : null}
+        <GatewayRequestPolicyRow />
       </CxCard>
     </CxSection>
+  );
+}
+
+// 本机授权单独保存，普通设置草稿、导入和云同步不能代替风险确认。
+function GatewayRequestPolicyRow() {
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    void invoke<boolean>("gateway_request_policy_mode")
+      .then((value) => { if (active) setEnabled(value === true); })
+      .catch((reason) => { if (active) setError(stringifyError(reason)); });
+    return () => { active = false; };
+  }, []);
+
+  async function toggle() {
+    if (enabled === null || pending) return;
+    setPending(true);
+    try {
+      const next = !enabled;
+      if (next && !(await appConfirm(
+        t("当前和以后启用的所有网关请求拓展都能限制并发、缩短等待时间、减少或禁止重试。限制过严可能中断对话，上游仍可能计费。请只启用可信拓展。关闭后从下一次请求起恢复原设置。"),
+        { title: t("开启网关拓展开发者模式？"), confirmText: t("了解风险并开启"), danger: true },
+      ))) return;
+      const saved = await invoke<boolean>("gateway_request_policy_mode", { enabled: next, confirmed: next });
+      setEnabled(saved === true);
+      setError("");
+    } catch (reason) {
+      setError(stringifyError(reason));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <CxRow
+      title={t("网关拓展开发者模式")}
+      detail={error || t("允许网关请求拓展限制并发、缩短等待时间、减少重试。仅在本机生效，默认关闭。")}
+    >
+      <Switch
+        key={pending ? "confirming" : "ready"}
+        label={t("网关拓展开发者模式")}
+        disabled={enabled === null || pending}
+        on={enabled === true}
+        onToggle={() => void toggle()}
+      />
+    </CxRow>
   );
 }
 
@@ -368,7 +529,13 @@ export function MaintenanceScreen({
             <StatusBadge status={overview?.codex_app.status} />
             <Menu>
               <MenuItem onClick={() => void actions.chooseCodexAppPath("folder")}>{t("选择应用目录")}</MenuItem>
-              <MenuItem onClick={() => void actions.chooseCodexAppPath("file")}>{enhancementPlatform === "windows" ? t("选择 Codex.exe") : t("选择 Codex.app")}</MenuItem>
+              <MenuItem onClick={() => void actions.chooseCodexAppPath("file")}>
+                {enhancementPlatform === "windows"
+                  ? t("选择 Codex.exe")
+                  : enhancementPlatform === "macos"
+                    ? t("选择 Codex.app")
+                    : t("选择可执行文件")}
+              </MenuItem>
               <MenuItem danger disabled={!savedCodexAppPath} onClick={() => void actions.clearCodexAppPath()}>{t("清除保存路径")}</MenuItem>
             </Menu>
           </CxRow>
@@ -468,6 +635,8 @@ export function MaintenanceScreen({
           ) : null}
         </CxCard>
       </CxSection>
+      {/* WSL 只在 Windows 上有：工作位置选 WSL 时 WSL 侧是另一份 CODEX_HOME（#3235）。 */}
+      {enhancementPlatform === "windows" ? <CodexWslSyncSection /> : null}
       <CxSection id="codex-settings-manual-launch" title={t("高级")}>
         <CxCard>
           {advanced}
@@ -482,7 +651,9 @@ export function MaintenanceScreen({
                 onChange={(event) => onLaunchFormChange({ ...launchForm, appPath: event.currentTarget.value })}
                 placeholder={savedCodexAppPath || (enhancementPlatform === "windows"
                   ? t("例如 C:\\Program Files\\WindowsApps\\OpenAI.Codex...\\app")
-                  : t("例如 /Applications/Codex.app"))}
+                  : enhancementPlatform === "macos"
+                    ? t("例如 /Applications/Codex.app")
+                    : t("例如 /usr/lib/chatgpt 或 ~/.nix-profile/bin/chatgpt"))}
               />
             </CxRow>
             <CxRow title={t("Debug 端口")}>
@@ -516,6 +687,7 @@ export function AboutScreen({
   sections,
   overview,
   update,
+  updateSettingsPending,
   updateDownload = null,
   updateInstallProgress,
   logs,
@@ -530,6 +702,8 @@ export function AboutScreen({
   onFormChange: (value: BackendSettings) => void;
   overview: OverviewResult | null;
   update: UpdateResult | null;
+  /** 后端从磁盘读取通道和下载源，自动保存完成后才能按新偏好检查和安装。 */
+  updateSettingsPending: boolean;
   /** 后台下载更新的状态（「有可用更新时自动下载」）。 */
   updateDownload?: UpdateDownloadState | null;
   updateInstallProgress: TaskProgress;
@@ -566,15 +740,15 @@ export function AboutScreen({
                   : t("尚未检查更新");
               return (
                 <CxRow
-                  badges={latest ? <CxBadge tone="ok">{ready ? tf("{0} 已下载", [latest]) : tf("有新版本 {0}", [latest])}</CxBadge> : null}
+                  badges={latest ? <><CxBadge tone="ok">{ready ? tf("{0} 已下载", [latest]) : tf("有新版本 {0}", [latest])}</CxBadge>{update?.prerelease ? <CxBadge tone="warn">Beta</CxBadge> : null}</> : null}
                   detail={<>{detail}{latest && update?.assetName ? ` · ${update.assetName}` : ""}</>}
                   icon={<img alt="" src={APP_LOGO_URL} />}
                   title={`Codex++ ${version}`}
                   tooltip={download?.state === "failed" ? download.message : undefined}
                 >
-                  <button className="cx-secondary" onClick={() => void actions.checkUpdate()} type="button"><RefreshCw />{t("检查更新")}</button>
+                  <button className="cx-secondary" disabled={updateSettingsPending || updateInstallProgress.active} onClick={() => void actions.checkUpdate()} type="button"><RefreshCw />{t("检查更新")}</button>
                   {latest ? (
-                    <button className="cx-primary" disabled={updateInstallProgress.active} onClick={() => void actions.performUpdate()} type="button">
+                    <button className="cx-primary" disabled={updateSettingsPending || updateInstallProgress.active} onClick={() => void actions.performUpdate()} type="button">
                       <Download />
                       {updateInstallProgress.active ? t("正在安装…") : ready ? t("安装") : t("下载并安装")}
                     </button>
@@ -596,6 +770,36 @@ export function AboutScreen({
               tooltip={t("检查到新版本后，在后台下载安装包并校验，下好后这里和侧栏会提示「安装」。不会自动安装，也不会重启 Codex++。")}
             >
               <Switch label={t("有可用更新时自动下载")} on={form.updateAutoDownload !== false} onToggle={() => onFormChange({ ...form, updateAutoDownload: form.updateAutoDownload === false })} />
+            </CxRow>
+            <CxRow
+              detail={t("稳定通道仅推送正式版本；预发布通道可提前体验 Beta / RC 测试版")}
+              title={t("更新通道")}
+            >
+              <AppSelect
+                ariaLabel={t("更新通道")}
+                disabled={updateInstallProgress.active}
+                onChange={(value) => onFormChange({ ...form, updateChannel: value === "beta" ? "beta" : "" })}
+                options={[
+                  { value: "stable", label: t("稳定通道（推荐）") },
+                  { value: "beta", label: t("预发布通道（Beta）") },
+                ]}
+                size="sm"
+                value={form.updateChannel === "beta" ? "beta" : "stable"}
+              />
+            </CxRow>
+            <CxRow
+              detail={t("留空使用 GitHub 官方直连；填 https:// 镜像前缀或含 {url} 模板可加速下载。安装包始终对照官方 SHA256SUMS.txt 校验，不通过将拒绝安装")}
+              title={t("安装包下载源（可选）")}
+            >
+              <Input
+                aria-label={t("安装包下载源（可选）")}
+                className="cx-set-input"
+                disabled={updateInstallProgress.active}
+                onChange={(event) => onFormChange({ ...form, updateDownloadMirror: event.currentTarget.value })}
+                placeholder="https://gh-proxy.com/"
+                spellCheck={false}
+                value={form.updateDownloadMirror ?? ""}
+              />
             </CxRow>
             {update?.updateAvailable && update.releaseSummary ? (
               <details className="app-update-notes cx-set-disclosure">
@@ -884,7 +1088,7 @@ export function GlobalSettingsScreen({
         <CxSection title={t("存放位置")}>
           <CxCard>
             <CxRow
-              detail={<code className="cx-set-path" title={settingsPath}>{settingsPath || "—"}</code>}
+              detail={<code className="cx-set-path" title={settingsPath}>{settingsPath ? settingsPath.replace(/^\/Users\/[^/]+(?=\/|$)/, "~").replace(/^\/home\/[^/]+(?=\/|$)/, "~").replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, "~") : "—"}</code>}
               title={t("配置文件路径")}
               tooltip={t("只迁移 settings.json；日志、备份、Skills 和运行状态仍留在原状态目录。更换后建议重新打开管理器。")}
             >
@@ -895,6 +1099,7 @@ export function GlobalSettingsScreen({
             </CxRow>
           </CxCard>
         </CxSection>
+        <CloudSyncPanel notify={(message) => void actions.showMessage(t("加密云同步"), message, "ok")} />
       </div> : null}
     </>
   );
@@ -920,8 +1125,9 @@ function LogsPanel({ logs, actions }: { logs: LogsResult | null; actions: Action
         <>
           {logDetail ? <span title={logs?.path ?? ""}>{logDetail}</span> : null}
           <button className="cx-secondary" onClick={() => void actions.copyLogs()} type="button"><Copy />{t("复制")}</button>
-          <Menu>
+          <Menu label={t("日志操作")} showLabel>
             <MenuItem onClick={() => void actions.refreshLogs()}>{t("刷新")}</MenuItem>
+            <MenuItem onClick={() => void actions.revealDiagnosticLog()}>{t("显示诊断日志文件")}</MenuItem>
             <MenuItem danger onClick={() => void actions.clearLogs()}>{t("清理日志")}</MenuItem>
           </Menu>
         </>
@@ -967,7 +1173,7 @@ function LogsPanel({ logs, actions }: { logs: LogsResult | null; actions: Action
         ) : null}
         {!shown.length ? <CxEmpty title={entries.length ? t("没有匹配的日志") : t("暂无日志。")} /> : null}
       </CxCard>
-      {logs?.path ? <code className="cx-set-caption">{logs.path}</code> : null}
+      {logs?.path ? <code className="cx-set-caption" title={logs.path}>{logs.path.replace(/^\/Users\/[^/]+(?=\/|$)/, "~").replace(/^\/home\/[^/]+(?=\/|$)/, "~").replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, "~")}</code> : null}
     </CxSection>
   );
 }
@@ -975,14 +1181,19 @@ function LogsPanel({ logs, actions }: { logs: LogsResult | null; actions: Action
 function DiagnosticsPanel({ diagnostics, actions }: { diagnostics: DiagnosticsResult | null; actions: Actions }) {
   // 先列关键信息，完整报告（反馈问题时复制给开发者）收在下面。
   const report = diagnostics?.report ?? "";
-  const facts = useMemo(() => diagnosticFacts(report), [report]);
+  const language = getLanguage();
+  const facts = useMemo(() => diagnosticFacts(report, t), [report, language]);
   return (
     <CxSection
       aside={
         <>
           <button className="cx-secondary" onClick={() => void actions.copyDiagnostics()} type="button"><Copy />{t("复制报告")}</button>
-          <Menu>
+          <Menu label={t("生成诊断")} showLabel>
             <MenuItem onClick={() => void actions.refreshDiagnostics()}>{t("重新生成")}</MenuItem>
+            <MenuItem onClick={() => void actions.refreshDiagnostics("layout")}>{t("检查 Codex 侧栏和改动提示")}</MenuItem>
+            {enhancementPlatform === "windows" && (
+              <MenuItem onClick={() => void actions.refreshDiagnostics("windowsCrashes")}>{t("生成含近 7 天崩溃摘要的报告")}</MenuItem>
+            )}
           </Menu>
         </>
       }
@@ -990,9 +1201,9 @@ function DiagnosticsPanel({ diagnostics, actions }: { diagnostics: DiagnosticsRe
     >
       <CxCard className="cx-set-mono-card cx-diagnostic-card">
         {facts.map((fact) => (
-          <CxRow key={fact.label} title={t(fact.label)}>
+          <CxRow key={fact.label} title={fact.label}>
             <span className="cx-diagnostic-value" data-tone={fact.tone} title={fact.value}>
-              {[fact.status ? t(fact.status) : "", fact.value ?? ""].filter(Boolean).join(" · ")}
+              {[fact.status, fact.value].filter(Boolean).join(" · ")}
             </span>
           </CxRow>
         ))}
@@ -1039,4 +1250,123 @@ function codexExtraArgsToInput(args: string[] | undefined) {
 
 function inputToCodexExtraArgs(value: string) {
   return value === "" ? [] : value.split(/\r?\n/);
+}
+
+export function WebSearchSettingsPanel({ form, onFormChange, focusRequested, onFocused }: {
+  focusRequested: boolean;
+  onFocused: () => void;
+  form: BackendSettings;
+  onFormChange: (value: BackendSettings) => void;
+}) {
+  useEffect(() => {
+    if (!focusRequested) return;
+    const panel = document.getElementById("gateway-web-search");
+    panel?.scrollIntoView({ block: "start" });
+    panel?.querySelector("button")?.focus({ preventScroll: true });
+    onFocused();
+  }, [focusRequested, onFocused]);
+  const updateWebSearch = (patch: Partial<WebSearchSettings>) => onFormChange({
+    ...form,
+    webSearch: { ...form.webSearch, ...patch },
+  });
+  const issue = webSearchSettingsValidationMessage(webSearchSettingsIssue(form.webSearch));
+  const providerKey = form.webSearch.provider === "exa" ? form.webSearch.exaApiKey : form.webSearch.tavilyApiKey;
+  const providerKeyEnv = form.webSearch.provider === "exa" ? form.webSearch.exaApiKeyEnv : form.webSearch.tavilyApiKeyEnv;
+  const number = (value: unknown, fallback: number, min: number, max: number) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? Math.min(max, Math.max(min, Math.round(parsed))) : fallback;
+  };
+  return (
+    <CxSection id="gateway-web-search" title={t("Web 搜索")}>
+      <CxCard>
+        <CxRow title={t("启用服务端 Web 搜索")} detail={t("模型请求 web_search 时，由 Codex++ 调用搜索服务并把结果回填给模型。")}>
+          <Switch label={t("启用服务端 Web 搜索")} on={form.webSearch.enabled} disabled={!form.enhancementsEnabled}
+            onToggle={() => updateWebSearch({ enabled: !form.webSearch.enabled })} />
+        </CxRow>
+        <div className="cx-set-block">
+          <div className="form-row">
+            <Label className="field">
+              <span>{t("搜索提供商")}</span>
+              <AppSelect
+                ariaLabel={t("搜索提供商")}
+                onChange={(provider) => updateWebSearch({ provider })}
+                options={[
+                  { value: "exa", label: "Exa" },
+                  { value: "tavily", label: "Tavily" },
+                ]}
+                value={form.webSearch.provider}
+              />
+            </Label>
+            <Label className="field">
+              <span>{t("结果数量")}</span>
+              <Input
+                max={20}
+                min={1}
+                onChange={(event) => updateWebSearch({ resultLimit: number(event.currentTarget.value, 5, 1, 20) })}
+                type="number"
+                value={form.webSearch.resultLimit}
+              />
+            </Label>
+          </div>
+          <Label className="field">
+            <span>API Key</span>
+            <Input
+              autoComplete="off"
+              onChange={(event) => updateWebSearch(
+                form.webSearch.provider === "exa"
+                  ? { exaApiKey: event.currentTarget.value }
+                  : { tavilyApiKey: event.currentTarget.value },
+              )}
+              spellCheck={false}
+              type="password"
+              value={providerKey}
+            />
+          </Label>
+          <details className="stepwise-advanced enhance-service-advanced">
+            <summary>{t("高级参数")}</summary>
+            <div className="form-row">
+              <Label className="field">
+                <span>{t("API Key 环境变量")}</span>
+                <Input
+                  onChange={(event) => updateWebSearch(
+                    form.webSearch.provider === "exa"
+                      ? { exaApiKeyEnv: event.currentTarget.value }
+                      : { tavilyApiKeyEnv: event.currentTarget.value },
+                  )}
+                  placeholder={form.webSearch.provider === "exa" ? "EXA_API_KEY" : "TAVILY_API_KEY"}
+                  spellCheck={false}
+                  value={providerKeyEnv}
+                />
+              </Label>
+              <Label className="field">
+                <span>{t("搜索超时（秒）")}</span>
+                <Input
+                  max={60}
+                  min={1}
+                  onChange={(event) => updateWebSearch({ timeoutSeconds: number(event.currentTarget.value, 20, 1, 60) })}
+                  type="number"
+                  value={form.webSearch.timeoutSeconds}
+                />
+              </Label>
+              <Label className="field">
+                <span>{t("最大搜索轮数")}</span>
+                <Input
+                  max={10}
+                  min={1}
+                  onChange={(event) => updateWebSearch({ maxRounds: number(event.currentTarget.value, 3, 1, 10) })}
+                  type="number"
+                  value={form.webSearch.maxRounds}
+                />
+              </Label>
+            </div>
+          </details>
+          {issue ? <p className="field-hint" role="alert">{issue}</p> : null}
+          <div className="hint-line enhance-service-note">
+            <CxStatusIcon tone="off"><Info /></CxStatusIcon>
+            <span>{t("仅 Chat Completions 供应商会使用此能力；Responses 原生搜索仍由上游执行。查询词会发送到所选搜索服务。")}</span>
+          </div>
+        </div>
+      </CxCard>
+    </CxSection>
+  );
 }

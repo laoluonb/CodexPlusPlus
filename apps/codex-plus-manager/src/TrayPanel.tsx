@@ -1,3 +1,4 @@
+import { enhancementPlatformFromUserAgent } from "./enhancement-catalog";
 import { flowProviderSlot } from "./flow-provider-colors";
 import "./flow-provider-colors.css";
 /**
@@ -16,6 +17,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import {
   Activity,
   AlertTriangle,
+  AppWindow,
   ChartColumn,
   Radio,
   Check,
@@ -64,10 +66,11 @@ import {
   maskAccountName,
   visibleOwnModels,
 } from "./gateway-model";
-import { AGENT_ICONS, APP_LOGO_URL, AutoTag, Avatar, AgentIcon, ModelViewGlyph } from "./gateway-ui";
+import { APP_LOGO_URL, AutoTag, Avatar, AgentIcon, ModelViewGlyph } from "./gateway-ui";
 import { HubTopology } from "./HubOverview";
 import type { HubLink } from "./hub-overview-model";
 import { FlowRequestRow, useRequestFlow } from "./RequestFlow";
+import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility";
 import { busyLinks, liveFlowRoutes, flowColumns, flowStatus } from "./request-flow-model";
 import {
   activeRelayItem,
@@ -247,10 +250,33 @@ export function TrayPanel() {
   }, []);
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void loadTab(tab);
-    }, REFRESH_MS[tab]);
-    return () => window.clearInterval(timer);
+    let timer: number | undefined;
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
+    const startTimer = () => {
+      if (timer === undefined && isWindowVisible()) {
+        timer = window.setInterval(() => {
+          if (isWindowVisible()) void loadTab(tab);
+        }, REFRESH_MS[tab]);
+      }
+    };
+    const unsubscribe = subscribeWindowVisibility((visible) => {
+      if (visible) {
+        void loadTab(tab);
+        startTimer();
+      } else {
+        clearTimer();
+      }
+    });
+    startTimer();
+    return () => {
+      clearTimer();
+      unsubscribe();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
 
@@ -337,7 +363,7 @@ export function TrayPanel() {
     void invoke("tray_panel_action", { action: "open" });
   };
 
-  const action = (name: "open" | "quit" | "hide") => void invoke("tray_panel_action", { action: name });
+  const action = (name: "open" | "windows" | "quit" | "hide") => void invoke("tray_panel_action", { action: name });
 
   // 面板靠失焦收起；没拿到焦点时不会失焦，就一直置顶关不掉（#3213）。给一个收起按钮，Esc 也收起。
   // 面板里的弹层后登记、排在上面，Esc 先关它们。
@@ -435,6 +461,12 @@ export function TrayPanel() {
           <Settings aria-hidden="true" />
           {t("设置")}
         </button>
+        {!confirmingQuit && enhancementPlatformFromUserAgent(navigator.userAgent) === "windows" ? (
+          <button className="tp-foot-button" onClick={() => action("windows")} type="button">
+            <AppWindow aria-hidden="true" />
+            {t("Codex 窗口")}
+          </button>
+        ) : null}
         <span />
         {confirmingQuit ? (
           <div className="tp-quit-confirm" role="group" aria-label={t("确认退出")}>
@@ -543,7 +575,7 @@ function HomeTab({
     <>
       <div className="tp-card tp-codex">
         <div className="tp-codex-top">
-          <img alt="" src={AGENT_ICONS.codexApp} />
+          <AgentIcon agent="codex" className="tp-codex-icon" />
           <div className="tp-codex-name">
             <strong>Codex</strong>
             <small>{overview?.codex_version ? `v${overview.codex_version}` : state === "missing" ? t("没有找到 Codex 应用") : "—"}</small>
@@ -820,7 +852,9 @@ function GatewayTab({
             const tokens = entry.usage ? `${formatTokens(entry.usage.inputTokens)} → ${formatTokens(entry.usage.outputTokens)}` : "";
             return (
               <div className="tp-log" key={entry.id}>
-                <img alt="" data-agent-icon={agent} src={AGENT_ICONS[agent === "codex" ? "codexApp" : agent] ?? AGENT_ICONS.codexApp} title={agentName(agent)} />
+                <span className="tp-log-icon-wrap" title={agentName(agent)}>
+                  <AgentIcon agent={agent} className="tp-log-icon" />
+                </span>
                 <div className="tp-log-main">
                   <strong>{groupDisplayName(payload, entry.upstreamModel || entry.model || "") ?? (entry.upstreamModel || entry.model || "—")}</strong>
                   <small>{[maskAccountName(entry.relayName ?? ""), tokens, entry.durationMs ? `${(entry.durationMs / 1000).toFixed(1)}s` : ""].filter(Boolean).join(" · ")}</small>

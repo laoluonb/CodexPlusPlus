@@ -16,6 +16,10 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { invoke } from "@tauri-apps/api/core";
+import { appConfirm } from "./app-dialog";
+import { releaseManagedCatalog } from "./catalog-release";
+import { SkydiveControl } from "./SkydiveControl";
+import { SshProviderControl } from "./SshProviderControl";
 import {
   Cable,
   Download,
@@ -42,6 +46,7 @@ import { useShowOtherAgents } from "./ProviderOwner";
 import { Menu, MenuItem, PageHeader } from "./ManagementPages";
 import { aggregateMemberCandidates } from "./aggregate-members";
 import { NativeAuthControl } from "./NativeAuthControls";
+import { shouldShowCodexLoginIdentity } from "./native-auth-model";
 import { buildCodexUnifiedProviders, CodexModeControls, CodexModelGroupsSection, CodexProviderList, type CodexConnectionMode } from "./CodexConnectionMode";
 import { ThirdPartyImportDialog } from "./ThirdPartyImportDialog";
 import { relayBillingCacheKey, relayBillingProbeEligible, type RelayBillingProbe } from "./relay-billing";
@@ -87,7 +92,8 @@ import {
   stringifyError,
   ToggleVisual,
 } from "./app-shared";
-import { RelayProfileDetail } from "./RelayEditor";
+import { lazyNamed } from "./lazy-page";
+const RelayProfileDetail = lazyNamed(() => import("./RelayEditor"), "RelayProfileDetail");
 
 /** 「Codex 连接」页把「打开某个供应商的编辑页并跳到某项设置」交给嵌在页底「高级」里的列表用。 */
 const RelayProfileLinkContext = createContext<((profileId: string, section: "proxy") => void) | null>(null);
@@ -446,6 +452,7 @@ export function RelayScreen({
   advanced,
   advancedOpen = false,
   onOpenGateway,
+  onComputerUse,
   onManageGroups,
   onConnectGateway,
   sharedConnecting = false,
@@ -471,6 +478,7 @@ export function RelayScreen({
   advancedOpen?: boolean;
   /** 打开网关的共享供应商。 */
   onOpenGateway?: () => void;
+  onComputerUse?: () => void;
   /** 跳到本地服务「路由」页管理模型组。 */
   onManageGroups?: () => void;
   /** 顶部切到「聚合」：Codex 经本地服务，用打开的全部供应商（其余接入设置沿用上次的）。 */
@@ -533,6 +541,38 @@ export function RelayScreen({
     : null;
   const saveRelaySettings = async (next: BackendSettings) => {
     return actions.saveSettingsValue(next, true);
+  };
+  const [catalogBusy, setCatalogBusy] = useState(false);
+  const checkManagedCatalog = async () => {
+    if (catalogBusy || takenOverByGateway || normalized.relayProfilesEnabled) return;
+    setCatalogBusy(true);
+    const title = t("检查模型目录");
+    try {
+      const state = await releaseManagedCatalog(
+        (revision) => invoke("release_codex_model_catalog", { revision }),
+        (file) => appConfirm(
+          tf("当前模型列表来自 model-catalogs/{0}。只在 config.toml 中注释掉这一行 model_catalog_json，保留目录文件、当前模型和登录信息。重启 Codex 后按供应商原有方式加载模型。", [file]),
+          { title, confirmText: t("注释目录指针") },
+        ),
+      );
+      if (state === "cancelled") return;
+      await actions.showMessage(title, state === "released"
+        ? t("已注释目录指针。重启 Codex 后生效，取消该行注释可恢复。")
+        : t("没有找到当前供应商可解除的受管目录。外部目录和手写配置保持原样。"), "ok");
+    } catch (error) {
+      await actions.showMessage(title, t(error instanceof Error ? error.message : String(error)), "failed");
+    } finally {
+      setCatalogBusy(false);
+    }
+  };
+  const selfManage = async () => {
+    if (takenOverByGateway || !normalized.relayProfilesEnabled || actions.relaySwitching) return;
+    if (await appConfirm(t("保留当前配置并关闭供应商配置切换。已经写入的地址和模型目录不会自动还原，依赖本地转发的连接仍需运行 Codex++。关闭后可单独检查并解除受管模型目录。"), {
+      title: t("自行管理 Codex 配置"),
+      confirmText: t("关闭配置切换"),
+    })) {
+      await saveRelaySettings({ ...normalized, relayProfilesEnabled: false });
+    }
   };
   // 拖拽排序专用保存：松手时乐观写入表单，卡片立即落位；等 save_settings 回读
   // 会让卡片先弹回原位、保存完成后再整体跳一次。详情页保存与「配置切换」开关
@@ -648,8 +688,10 @@ export function RelayScreen({
         stripResponsesImageDetail: draft.stripResponsesImageDetail,
         stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent,
         imageCompress: draft.imageCompress,
+        zstdRequestCompression: draft.zstdRequestCompression,
         disableToolSearch: draft.disableToolSearch,
         multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
+        compactionModel: draft.compactionModel?.trim() || "",
       },
       { allowGenerateFiles: true },
     );
@@ -718,27 +760,29 @@ export function RelayScreen({
         <ThirdPartyImportDialog actions={actions} ccsProviders={ccsProviders} form={normalized} onClose={() => setThirdPartyImportOpen(false)} />
       ) : null}
       {detailProfile ? (
-        <RelayProfileDetail
-          profile={detailProfile}
-          poolEntry={detailPoolEntry}
-          relayFiles={!isNewProfile && detailProfile.id === normalized.activeRelayId ? relayFiles : null}
-          form={normalized}
-          isNew={isNewProfile}
-          initialAggregateMode={isNewProfile ? newAggregateMode : null}
-          initialSection={isNewProfile ? null : detailSection}
-          onBack={() => {
-            setNewProfileDraft(null);
-            setNewAggregateMode(null);
-            setDetailProfileId(null);
-          }}
-          onFormChange={saveRelaySettings}
-          onSaved={() => {
-            setNewProfileDraft(null);
-            setNewAggregateMode(null);
-            setDetailProfileId(null);
-          }}
-          actions={actions}
-        />
+        <Suspense fallback={null}>
+          <RelayProfileDetail
+            profile={detailProfile}
+            poolEntry={detailPoolEntry}
+            relayFiles={!isNewProfile && detailProfile.id === normalized.activeRelayId ? relayFiles : null}
+            form={normalized}
+            isNew={isNewProfile}
+            initialAggregateMode={isNewProfile ? newAggregateMode : null}
+            initialSection={isNewProfile ? null : detailSection}
+            onBack={() => {
+              setNewProfileDraft(null);
+              setNewAggregateMode(null);
+              setDetailProfileId(null);
+            }}
+            onFormChange={saveRelaySettings}
+            onSaved={() => {
+              setNewProfileDraft(null);
+              setNewAggregateMode(null);
+              setDetailProfileId(null);
+            }}
+            actions={actions}
+          />
+        </Suspense>
       ) : null}
       {poolAdding ? (
         <Suspense fallback={null}>
@@ -759,16 +803,34 @@ export function RelayScreen({
       {connection}
       <EnvConflictNotice envConflicts={envConflicts} actions={actions} />
       <SshRemoteLoopbackNotice notice={envConflicts?.sshRemoteLoopback ?? null} />
+      {gatewayPayload?.codexProxyPending ? (
+        <CxBanner
+          title={t("Codex 常驻代理尚未启动")}
+          detail={t("当前连接需要本地代理。若反复重连，可在此重新启动监听，保留供应商和登录设置。")}
+          icon={<ShieldAlert />}
+          tone="warn"
+        >
+          <button className="cx-secondary" disabled={poolBusy !== null}
+            onClick={() => void runGateway("start-helper", "start_configured_helper", {}, t("启动本地服务"))} type="button">
+            {poolBusy === "start-helper" ? t("正在启动…") : t("启动本地服务")}
+          </button>
+        </CxBanner>
+      ) : null}
       {!normalized.relayProfilesEnabled ? (
         <CxBanner
           detail={takenOverByGateway
             ? t("Codex++ 无法重新接入 Codex。重新开启只恢复配置写入能力，不会切换直连供应商或断开当前本地服务。")
-            : t("Codex++ 不会写入 Codex 的 config.toml / auth.json，直连供应商列表已隐藏。")}
+            : t("已停止自动切换供应商。当前配置仍保留，若模型列表受限，可检查本机受管目录。")}
           icon={<PowerOff />}
           title={t("供应商配置切换已关闭")}
           tone="warn"
         >
-          <button className="cx-primary" onClick={() => void saveRelaySettings({ ...normalized, relayProfilesEnabled: true })} type="button">{t("打开配置切换")}</button>
+          {!takenOverByGateway ? (
+            <button className="cx-secondary" disabled={catalogBusy} onClick={() => void checkManagedCatalog()} type="button">
+              {t("检查模型目录")}
+            </button>
+          ) : null}
+          <button className="cx-primary" disabled={catalogBusy} onClick={() => void saveRelaySettings({ ...normalized, relayProfilesEnabled: true })} type="button">{t("打开配置切换")}</button>
         </CxBanner>
       ) : null}
       {/* 供应商列表是这页的主体，放在最前面。连接方式（聚合 / 直连）和聚合时的默认模型在分区标题行右侧，
@@ -799,6 +861,17 @@ export function RelayScreen({
                 />
               ) : null}
               <Menu label={t("更多供应商操作")}>
+                {takenOverByGateway ? (
+                  onDisconnectGateway ? (
+                    <MenuItem disabled={sharedConnecting || actions.relaySwitching} onClick={() => onDisconnectGateway()}>
+                      {t("预览断开并还原")}
+                    </MenuItem>
+                  ) : null
+                ) : (
+                  <MenuItem disabled={sharedConnecting || actions.relaySwitching} onClick={() => void selfManage()}>
+                    {t("自行管理 Codex 配置")}
+                  </MenuItem>
+                )}
                 {onManageGroups ? <MenuItem onClick={onManageGroups}>{t("管理模型组")}</MenuItem> : null}
                 {gatewayPayload?.pool.length ? (
                   <MenuItem
@@ -838,6 +911,7 @@ export function RelayScreen({
             onFormChange={saveRelaySettings}
             onShowOtherAgents={() => setShowOtherAgents(true)}
             onSwitchChatgptDirect={onSwitchChatgptDirect}
+            onDisconnectGateway={onDisconnectGateway}
             onSwitchProfile={switchRelayProfileFromList}
             payload={gatewayPayload}
             profiles={visibleProfiles}
@@ -856,8 +930,23 @@ export function RelayScreen({
           run={runGateway}
         />
       ) : null}
-      {/* Codex 登录身份（ChatGPT 账号 / 本地账号 / 不登录）不常改，放在供应商列表后面。 */}
-      <NativeAuthControl form={normalized} onRestart={() => actions.restart()} onSave={(next) => void saveRelaySettings(next)} />
+      {/* Codex 登录身份（ChatGPT 账号 / 本地账号 / 不登录）不常改，放在供应商列表后面。
+          直连纯官方账号时，上方供应商列表已经直接选定了官方账号，不再重复放一层身份选择。 */}
+      {shouldShowCodexLoginIdentity({
+        relayProfilesEnabled: normalized.relayProfilesEnabled,
+        mode,
+        activeOfficialDirect,
+        localLoginEnabled: normalized.chatgptCompatEnabled === true,
+      }) ? (
+        <NativeAuthControl form={normalized} onSave={(next) => void saveRelaySettings(next)} />
+      ) : null}
+      <SkydiveControl
+        chatgptCompatEnabled={normalized.chatgptCompatEnabled === true}
+        codexAppSkipCloudSession={normalized.codexAppSkipCloudSession === true}
+        nativeAuthMode={normalized.chatgptCompatEnabled === true ? "local" : normalized.nativeAuthSelection?.mode}
+        onComputerUse={onComputerUse}
+      />
+      <SshProviderControl enabled={normalized.relayProfilesEnabled} />
       {/* 更多设置：都不常改，默认折起来放在列表下面。
           「切换时保留」对直连和网关都生效（网关重写 Codex 配置也走同一条切换流程，#3115）；
           配置切换关掉时承诺不写 config.toml / auth.json，这一项也就不显示。
@@ -878,41 +967,42 @@ export function RelayScreen({
                 tooltip={`${t("打开后，切换供应商、接入或重写本地服务、重启 Codex 时：实时 config.toml 里改过的 MCP 服务器（命令、参数、env、超时）以实时文件为准，缺失的项目信任设置和通知命令从实时文件补回。直连和本地服务都适用。")}\n\n${t("始终按目标重写的供应商设置：model_provider、model、供应商地址与凭据、模型目录。不论开关都保留：Codex++ 没有托管的 MCP / 插件条目、[[skills.config]] 技能启停；用共享供应商时 developer_instructions 等根级个人设置也会跟着走。")}`}
                 title={t("切换时保留实时配置里的改动")}
               >
-                <label className="switch-row compact relay-master-switch relay-master-switch-compact">
-                  <input
-                    aria-label={t("切换时保留实时配置里的改动")}
-                    checked={normalized.relayPreserveNonproviderSettings === true}
-                    onChange={(event) => {
-                      const next = { ...normalized, relayPreserveNonproviderSettings: event.currentTarget.checked };
-                      void saveRelaySettings(next);
-                    }}
-                    type="checkbox"
-                  />
-                  <span>{t("保留")}</span>
-                  <ToggleVisual />
-                </label>
+                <Switch
+                  label={t("切换时保留实时配置里的改动")}
+                  on={normalized.relayPreserveNonproviderSettings === true}
+                  onToggle={() => {
+                    const next = { ...normalized, relayPreserveNonproviderSettings: !(normalized.relayPreserveNonproviderSettings === true) };
+                    void saveRelaySettings(next);
+                  }}
+                />
               </CxRow>
             ) : null}
-            {takenOverByGateway && normalized.relayProfilesEnabled ? null : (
+            {takenOverByGateway && normalized.relayProfilesEnabled ? (
+              <CxRow
+                detail={t("先预览并还原接入前的直连配置，再关闭供应商配置切换。")}
+                title={t("自行管理 Codex 配置")}
+              >
+                {onDisconnectGateway ? (
+                  <button className="cx-secondary" disabled={sharedConnecting || actions.relaySwitching} onClick={() => onDisconnectGateway()} type="button">
+                    {t("预览断开并还原")}
+                  </button>
+                ) : null}
+              </CxRow>
+            ) : (
               <>
                 <CxRow
-                  detail={t("关闭后 Codex++ 不再写入 Codex 的 config.toml / auth.json；启动 Codex 时始终不会自动改这些文件。")}
+                  detail={t("关闭后不再自动改写供应商和模型目录，保留现有文件。需要恢复原生模型列表时，可在页顶检查受管目录。")}
                   title={t("供应商配置切换")}
                   tooltip={takenOverByGateway ? t("重新开启配置切换只恢复 Codex++ 写入 Codex 配置的能力，不会切换直连供应商或断开当前本地服务。") : undefined}
                 >
-                  <label className="switch-row compact relay-master-switch relay-master-switch-compact">
-                    <input
-                      aria-label={t("启用供应商配置切换")}
-                      checked={normalized.relayProfilesEnabled}
-                      onChange={(event) => {
-                        const next = { ...normalized, relayProfilesEnabled: event.currentTarget.checked };
-                        void saveRelaySettings(next);
-                      }}
-                      type="checkbox"
-                    />
-                    <span>{t("配置切换")}</span>
-                    <ToggleVisual />
-                  </label>
+                  <Switch
+                    label={t("启用供应商配置切换")}
+                    on={normalized.relayProfilesEnabled}
+                    onToggle={() => {
+                      const next = { ...normalized, relayProfilesEnabled: !normalized.relayProfilesEnabled };
+                      void saveRelaySettings(next);
+                    }}
+                  />
                 </CxRow>
                 <RelayProfileLinkContext.Provider value={openRelayProfileSection}>
                   {advanced}

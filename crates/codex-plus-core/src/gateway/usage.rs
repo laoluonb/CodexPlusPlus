@@ -77,6 +77,9 @@ pub struct UsageRow {
     pub provider_id: String,
     pub provider: String,
     pub model: String,
+    /// 请求实际使用的服务档位（如 `priority`，空串表示标准档位，#3065）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub service_tier: String,
     #[serde(flatten)]
     pub counts: UsageCounts,
     /// 不认识的字段（更新版本加的统计项）原样保留：回滚后这一版继续累加时不把它们丢掉。
@@ -161,6 +164,7 @@ impl UsageStore {
             known.agent == row.agent
                 && known.provider_id == row.provider_id
                 && known.model == row.model
+                && known.service_tier == row.service_tier
         }) {
             Some(known) => {
                 known.counts.add(&row.counts);
@@ -229,6 +233,13 @@ impl UsageStore {
             );
         }
         let mut dated_counts = BTreeMap::new();
+        // 登录账号的短 ID 可以复用，保留历史记录的名称，避免把旧账号的用量显示在新账号名下。
+        let current_names: BTreeMap<_, _> = gateway.providers.iter()
+            .filter(|provider| !provider.source.starts_with("login:")
+                && crate::gateway::accounts::relay_account_kind(&provider.relay).is_none())
+            .map(|provider| (provider.relay.id.as_str(), provider.relay.name.trim()))
+            .filter(|(_, name)| !name.is_empty())
+            .collect();
         // 公开价格表兜底的按模型查询缓存：多天多行重复模型不再反复线性扫全表。
         let mut fallback_price_cache: std::collections::HashMap<&str, Option<ProviderPrice>> =
             std::collections::HashMap::new();
@@ -277,7 +288,11 @@ impl UsageStore {
                                 .clone()
                         }),
                 };
-                let price = price.as_ref();
+                let effective_price = price.and_then(|p| p.for_service_tier(Some(&row.service_tier)));
+                let price = effective_price.as_ref();
+                let provider_label = current_names.get(row.provider_id.as_str())
+                    .copied()
+                    .unwrap_or(row.provider.as_str());
                 add_group(
                     &mut summary.by_agent,
                     &row.agent,
@@ -288,7 +303,7 @@ impl UsageStore {
                 add_group(
                     &mut summary.by_provider,
                     &row.provider_id,
-                    &row.provider,
+                    provider_label,
                     &row.counts,
                     price,
                 );
@@ -309,7 +324,7 @@ impl UsageStore {
                     date: day.clone(),
                     agent: row.agent.clone(),
                     provider_id: row.provider_id.clone(),
-                    provider: row.provider.clone(),
+                    provider: provider_label.to_string(),
                     model: row.model.clone(),
                     counts: row.counts,
                 });
@@ -400,6 +415,7 @@ pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<
         Some(provider) => provider.price_for(entry.usage_model()),
         None => gateway.forgotten_price_for(&entry.relay_id, entry.usage_model()),
     }?;
+    let effective = price.for_service_tier(usage.service_tier.as_deref())?;
     let counts = UsageCounts {
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
@@ -407,7 +423,7 @@ pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<
         ..UsageCounts::default()
     };
     let mut costs = Vec::new();
-    add_cost(&mut costs, price, &counts);
+    add_cost(&mut costs, &effective, &counts);
     costs.pop()
 }
 
@@ -423,6 +439,7 @@ fn public_price_for(
         input: matched.input,
         cached_input: matched.cached_input,
         output: matched.output,
+        ..ProviderPrice::default()
     })
 }
 
@@ -529,6 +546,18 @@ pub fn local_day(timestamp_ms: u64) -> String {
         .unwrap_or_else(|_| UNDATED_USAGE_DAY.to_string())
 }
 
+/// 统计截止日（含）和天数。按本地日历回退，避免夏令时切换日偏移一小时。
+pub fn usage_range(today: &str, range: &str) -> (String, Option<u32>) {
+    let days = match range {
+        "yesterday" => return (shift_day(today, -1), Some(1)),
+        "today" => Some(1),
+        "7d" => Some(7),
+        "all" => None,
+        _ => Some(30),
+    };
+    (today.to_string(), days)
+}
+
 /// 日期加减天数。
 pub fn shift_day(day: &str, delta: i64) -> String {
     rusqlite::Connection::open_in_memory()
@@ -561,6 +590,7 @@ pub fn record_entry_in(store: &UsageStore, entry: &RequestLogEntry) -> anyhow::R
         provider_id: entry.relay_id.clone(),
         provider: entry.relay_name.clone(),
         model: entry.usage_model().to_string(),
+        service_tier: usage.service_tier.clone().unwrap_or_default(),
         counts: UsageCounts {
             calls: 1,
             errors: u64::from(!entry.success),
@@ -647,6 +677,36 @@ mod tests {
     }
 
     #[test]
+    fn yesterday_limits_totals_groups_and_hours_to_previous_calendar_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(dir.path().join(USAGE_FILE));
+        for (day, hour, calls) in [
+            ("2024-02-28", 22, 10),
+            ("2024-02-29", 0, 2),
+            ("2024-02-29", 23, 3),
+            ("2024-03-01", 0, 20),
+        ] {
+            let mut row = UsageRow::default();
+            row.counts.calls = calls;
+            row.model = day.into();
+            store.record_at(day, Some(hour), row).unwrap();
+        }
+        let (end, days) = usage_range("2024-03-01", "yesterday");
+        let summary = store.summary(&end, days, &GatewaySettings::default()).unwrap();
+        assert_eq!(summary.totals.calls, 5);
+        for groups in [&summary.by_agent, &summary.by_model, &summary.by_provider] {
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].counts.calls, 5);
+        }
+        assert_eq!(summary.days.len(), 1);
+        assert_eq!(summary.days[0].date, "2024-02-29");
+        assert_eq!(summary.daily_routes[0].date, "2024-02-29");
+        let hours = summary.hours.unwrap();
+        assert_eq!(hours.len(), 2);
+        assert_eq!((hours[0].hour, hours[1].hour), (0, 23));
+    }
+
+    #[test]
     fn today_returns_observed_hours_without_allocating_legacy_daily_rows() {
         let dir = tempfile::tempdir().unwrap();
         let store = UsageStore::at(dir.path().join(USAGE_FILE));
@@ -718,6 +778,7 @@ mod tests {
             input: 2.0,
             cached_input: 0.5,
             output: 8.0,
+            ..ProviderPrice::default()
         });
         gateway.providers.push(provider);
         let summary = store.summary(&day, Some(7), &gateway).unwrap();
@@ -847,6 +908,7 @@ mod tests {
             input: 2.0,
             cached_input: 0.5,
             output: 8.0,
+            ..ProviderPrice::default()
         });
         gateway.providers.clear();
         gateway.providers.push(provider);
@@ -870,6 +932,8 @@ mod tests {
     ) -> RequestLogEntry {
         RequestLogEntry {
             route: None,
+            purpose: None,
+            locally_rejected: false,
             context_summary: None,
             id: "id".to_string(),
             timestamp_ms: 1_790_000_000_000,
@@ -897,12 +961,17 @@ mod tests {
             phase: None,
             error: None,
             stream_outcome: None,
+            request_body_bytes: None,
+            inline_image_count: None,
+            inline_image_bytes: None,
+            payload_shrunk: None,
             usage: Some(RequestUsage {
                 input_tokens: input,
                 output_tokens: output,
                 cached_tokens: cached,
                 cached_tokens_known: true,
                 reasoning_tokens: 1,
+                service_tier: None,
             }),
             cache_hit_ratio: None,
             final_response_evidence: None,
@@ -956,6 +1025,7 @@ mod tests {
                 input: 2.0,
                 cached_input: 0.5,
                 output: 8.0,
+                ..ProviderPrice::default()
             }),
             upstream_new: Vec::new(),
             upstream_gone: Vec::new(),
@@ -1045,5 +1115,112 @@ mod tests {
         let row = &saved["days"][&day][0];
         assert_eq!(row["calls"], 3);
         assert_eq!(row["cacheWriteTokens"], 77);
+    }
+
+    #[test]
+    fn fast_service_tier_bills_by_fast_rate_and_never_silently_uses_standard() {
+        let mut gateway = GatewaySettings::default();
+        let mut provider = GatewayProvider::new(
+            RelayProfile {
+                id: "p1".to_string(),
+                name: "P1".to_string(),
+                ..RelayProfile::default()
+            },
+            "",
+        );
+        provider.price = Some(ProviderPrice {
+            currency: "USD".to_string(),
+            input: 10.0,
+            cached_input: 5.0,
+            output: 30.0,
+            ..ProviderPrice::default()
+        });
+        gateway.providers.push(provider.clone());
+
+        // 未配置 Fast 价格时，priority 档位返回 None（不静默按标准价误算）
+        let mut fast_entry = entry(Some("codex"), "p1", 1_000_000, 1_000_000, 0);
+        fast_entry.usage.as_mut().unwrap().service_tier = Some("priority".to_string());
+        assert!(entry_cost(&fast_entry, &gateway).is_none());
+
+        // 自动降级回 default 档位时按标准价计费（10 + 30 = 40）
+        let mut downgraded = fast_entry.clone();
+        downgraded.usage.as_mut().unwrap().service_tier = Some("default".to_string());
+        let std_cost = entry_cost(&downgraded, &gateway).unwrap();
+        assert!((std_cost.amount - 40.0).abs() < 1e-9);
+
+        // 配置 fast_multiplier = 2.0 后按 2 倍计费（80）
+        provider.price.as_mut().unwrap().fast_multiplier = Some(2.0);
+        gateway.providers[0] = provider;
+        let fast_cost = entry_cost(&fast_entry, &gateway).unwrap();
+        assert!((fast_cost.amount - 80.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn summary_resolves_current_provider_name_and_falls_back_for_deleted_provider() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(temp.path().join("gateway-usage.json"));
+        let day = local_day(1_790_000_000_000);
+        let text = serde_json::json!({
+            "version": 1,
+            "days": {
+                day.clone(): [
+                    {
+                        "agent": "codex",
+                        "providerId": "old-provider",
+                        "provider": "旧供应商名",
+                        "model": "gpt-6-sol",
+                        "calls": 3,
+                        "inputTokens": 300,
+                        "outputTokens": 100
+                    },
+                    {
+                        "agent": "codex",
+                        "providerId": "gone-provider",
+                        "provider": "已删旧站",
+                        "model": "gpt-6-sol",
+                        "calls": 1,
+                        "inputTokens": 100,
+                        "outputTokens": 50
+                    }
+                ]
+            }
+        });
+        std::fs::write(&store.path, text.to_string()).unwrap();
+
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: "old-provider".to_string(),
+                name: "新供应商名".to_string(),
+                ..RelayProfile::default()
+            },
+            "custom",
+        ));
+
+        let summary = store.summary(&day, None, &gateway).unwrap();
+        let renamed = summary
+            .by_provider
+            .iter()
+            .find(|group| group.key == "old-provider")
+            .unwrap();
+        assert_eq!(renamed.label, "新供应商名");
+        let gone = summary
+            .by_provider
+            .iter()
+            .find(|group| group.key == "gone-provider")
+            .unwrap();
+        assert_eq!(gone.label, "已删旧站");
+        let renamed_route = summary
+            .daily_routes
+            .iter()
+            .find(|route| route.provider_id == "old-provider")
+            .unwrap();
+        assert_eq!(renamed_route.provider, "新供应商名");
+
+        // 登录账号的短 ID 可在删除后复用，历史账单不能套用新账号名。
+        gateway.providers[0].source = "login:chatgpt".into();
+        let history = store.summary(&day, None, &gateway).unwrap();
+        let previous = history.by_provider.iter().find(|group| group.key == "old-provider").unwrap();
+        assert_eq!(previous.label, "旧供应商名");
     }
 }

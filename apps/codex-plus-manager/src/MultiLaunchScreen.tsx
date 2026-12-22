@@ -1,8 +1,8 @@
 // Codex 多开页。
-import { Info, Layers3, PowerOff, RefreshCw, RotateCcw, Rocket } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { AppWindow, Info, Layers3, PowerOff, RefreshCw, RotateCcw, Rocket } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { AgentIcon, Avatar } from "./gateway-ui";
+import { AGENT_ICONS, Avatar } from "./gateway-ui";
 import { useGatewayPayload } from "./hub-shared";
 import { Menu, MenuItem, PageHeader } from "./ManagementPages";
 import { t, tf } from "@/i18n";
@@ -15,6 +15,7 @@ import {
   multiLaunchInstanceLabel as formatMultiLaunchInstanceLabel,
   multiLaunchInstanceRunning,
   multiLaunchInstanceStatus,
+  restoreWindowRequest,
   runningInstancesForProfile,
 } from "./multi-launch-model";
 import * as AgentCx from "./cx-layout"; // cx-pages:agents：Agent 页面在函数内解构，避免和别的分组的具名导入重名
@@ -127,7 +128,11 @@ export function CodexMultiLaunchScreen({
           </button>
         )}
       />
-      <CxSection count={instances.length} title={t("运行中的实例")}>
+      <CxSection
+        aside={windows ? t("最小化后实例仍在后台运行，可从托盘的「Codex 窗口」恢复。") : undefined}
+        count={instances.length}
+        title={t("运行中的实例")}
+      >
         <CxCard className="multi-launch-running-panel">
           {instances.length ? instances.map((instance) => {
             const status = multiLaunchInstanceStatus(instance);
@@ -162,9 +167,21 @@ export function CodexMultiLaunchScreen({
                 <CxRow
                   badges={<CxBadge tone={tone === "good" ? "ok" : tone === "bad" ? "danger" : tone === "warn" ? "warn" : "neutral"}>{statusLabel(status)}</CxBadge>}
                   detail={<span data-failed={failure ? "true" : undefined} title={detail}>{detail || t("未提供进程详情")}</span>}
-                  icon={<CxStatusIcon tone={running ? "ok" : failure ? "danger" : "off"}>{instance.isMain ? <AgentIcon agent="codex" className="multi-launch-main-icon" /> : <span className="multi-launch-initial">{providerInitial(label)}</span>}</CxStatusIcon>}
+                  icon={<CxStatusIcon tone={running ? "ok" : failure ? "danger" : "off"}>{instance.isMain ? <i aria-hidden="true" className="gw-agent-mono multi-launch-main-icon" style={{ "--gw-agent-icon": `url("${AGENT_ICONS.codex}")` } as CSSProperties} /> : <span className="multi-launch-initial">{providerInitial(label)}</span>}</CxStatusIcon>}
                   title={label}
                 >
+                  {windows && running ? (
+                    <button
+                      className="cx-secondary"
+                      disabled={!restoreWindowRequest(instance) || !!actions.multiLaunchActionPending}
+                      onClick={() => void actions.restoreMultiLaunchInstance(instance)}
+                      title={instance.windowId ? t("恢复窗口") : t("无法确认窗口所属进程，请刷新后重试。")}
+                      type="button"
+                    >
+                      <AppWindow />
+                      {t("恢复")}
+                    </button>
+                  ) : null}
                   <span title={(!canRestart || pending || mainInstance) ? restartTitle : undefined}>
                     <button
                       className="cx-secondary"

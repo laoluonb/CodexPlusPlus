@@ -31,7 +31,8 @@ test("路由页：「我的组」和「自动组」两段卡片，卡片上直�
   assert.doesNotMatch(page, /RouteDiagram|RouteCard|routeNarrative|DispatchTable|<ModelMatrix/);
   assert.match(page, /\{t\("我的组"\)\}/);
   assert.match(page, /\{t\("自动组"\)\}/);
-  assert.match(page, /"save_gateway_group_settings", \{\s*settings: \{ id, \.\.\.patch \},\s*\}/);
+  // 路由组按 Agent 各自一份（#2972）：改的是当前选中的 Agent 那份。
+  assert.match(page, /"save_gateway_group_settings", \{\s*settings: \{ id, \.\.\.patch \},\s*agent,\s*\}/);
   assert.match(page, /onChange=\{\(patch\) => saveMine\(group\.id, patch\)\}/);
   assert.match(page, /"save_gateway_auto_group_settings", \{\s*model: group\.name,\s*settings: patch,/);
   assert.match(page, /onPick=\{\(\) => onChange\(\{ pick: member\.model \}\)\}/);
@@ -67,7 +68,7 @@ test("模型组仅在依次和轮换模式提交有效移位", () => {
   assert.equal(orderGroupMembers(duplicated, ["b/model", "a/model", "c/model"]), null);
 
   const page = read("GatewayPage.tsx");
-  assert.match(page, /onReorder=\{\(models\) => run\([^,]+, "reorder_gateway_group_members", \{ id: group\.id, models \}/);
+  assert.match(page, /onReorder=\{\(models\) => run\([^,]+, "reorder_gateway_group_members", \{ id: group\.id, models, agent \}/);
   assert.match(page, /onReorder=\{\(models\) => run\([^,]+, "reorder_gateway_auto_group_members", \{ model: group\.name, models \}/);
   assert.doesNotMatch(page, /preserveMemberOrder/);
   assert.match(page, /key=\{memberKeys\[index\]\}/);
@@ -90,9 +91,18 @@ test("模型组编辑器有「图像输入」下拉（#3150）：跟随默认 / 
   assert.match(page, /\{ value: "", label: t\("跟随默认"\), hint: t\("图片能力取各成员的交集"\) \}/);
   assert.match(page, /listed\.map\(\(member\) => option\(member\.model, t\("组内成员"\)\)\)/);
   assert.match(page, /if \(value === IMAGE_INPUT_PICK\) setPickingImage\(true\);/);
-  assert.match(page, /onSave\(\{ id: group\?\.id \?\? "", name: name\.trim\(\), mode, sticky, members, imageInputModel \}\)/);
-  assert.match(page, /"save_gateway_group", \{ group \}, t\("保存组"\)/);
+  assert.match(page, /onSave\(\{ id: group\?\.id \?\? "", name: name\.trim\(\), mode, sticky, members, imageInputModel, sharedWith: owner\?\.sharedFrom \? sharedWith : undefined \}\)/);
+  assert.match(page, /"save_gateway_group", \{ group, agent \}, t\("保存组"\)/);
   assert.match(read("gateway-model.ts"), /imageInputModel\?: string;/);
   const en = read("i18n-en.ts");
   for (const key of ["图像输入", "跟随默认", "选择其他模型…", "请求里带图片时改发给 {0}"]) assert.ok(en.includes(`"${key}":`), key);
+});
+
+test("自动组切换到按权重后支持在成员行直接编辑并保存权重 (#3846)", () => {
+  const page = read("GatewayPage.tsx");
+  const css = read("GatewayPage.css");
+  assert.match(page, /onWeightChange=\{\(model, weight\) => saveAuto\(group, \{ memberWeights: \{ \[model\]: weight \} \}\)\}/);
+  assert.match(page, /className="gw-inline-field gw-route-member-weight gw-route-member-weight-editor"/);
+  assert.match(page, /const parsed = parseWeight\(raw\);/);
+  assert.doesNotMatch(css, /\.gw-route-member-row > \.gw-route-member-weight\s*\{\s*display:\s*none;/);
 });

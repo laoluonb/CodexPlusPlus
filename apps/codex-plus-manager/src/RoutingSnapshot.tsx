@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ArrowRight, CircleCheck, CircleMinus, CircleX, GitBranch, Server, Terminal } from "lucide-react";
-import { agentName, formatTokens, maskAccountName, type GatewayPayload } from "./gateway-model";
+import { agentName, allGroups, formatTokens, maskAccountName, providerDisplayName, type GatewayPayload } from "./gateway-model";
 import { t, tf } from "./i18n";
 import { flowAgent, type FlowEntry } from "./request-flow-model";
 import { requestContext, routingPathTargets } from "./routing-session-model";
@@ -10,12 +10,12 @@ export function RoutingPath({ entry, payload }: { entry: FlowEntry; payload: Gat
   const [expanded, setExpanded] = useState(false);
   const route = entry.route;
   const { targets, compact, used } = routingPathTargets(entry);
-  const group = payload?.groups.find(item => item.id === route?.groupId)?.name;
+  const group = allGroups(payload).find(item => item.id === route?.groupId)?.name;
   const show = expanded ? targets : compact;
   return <div className="route-path-map" role="group" aria-label={t("路由路径")}>
     <div className="route-path-node"><Terminal aria-hidden="true" /><div><b>{agentName(flowAgent(entry))}</b><code>{entry.model || t("未知模型")}</code></div></div>
     <ArrowRight aria-hidden="true" />
-    <div className="route-path-node"><GitBranch aria-hidden="true" /><div><b>Codex++</b><small>{group || t("聚合网关")}</small></div></div>
+    <div className="route-path-node"><GitBranch aria-hidden="true" /><div><b>Codex++</b><small>{group || t("本地服务")}</small></div></div>
     <ArrowRight aria-hidden="true" />
     <div className="route-path-targets">
       {targets.length === 0 && <div className="route-path-node"><Server aria-hidden="true" /><small>{t("未记录供应商")}</small></div>}
@@ -25,7 +25,7 @@ export function RoutingPath({ entry, payload }: { entry: FlowEntry; payload: Gat
         const state = accepted ? "answered" : observed?.outcome;
         const Icon = accepted ? CircleCheck : state === "skipped" ? CircleMinus : state ? CircleX : Server;
         return <div className="route-path-node" key={JSON.stringify([target.relayId, target.model])} data-outcome={state}>
-          <Icon aria-hidden="true" /><div><b>{maskAccountName(target.relayName || target.relayId)}</b><code>{target.model}</code></div>
+          <Icon aria-hidden="true" /><div><b>{maskAccountName(providerDisplayName(payload, target.relayId) ?? (target.relayName || target.relayId))}</b><code>{target.model}</code></div>
           <small>{t(accepted ? "上游已接受" : state === "skipped" ? "已跳过" : state ? "尝试失败" : "候选")}</small>
         </div>;
       })}

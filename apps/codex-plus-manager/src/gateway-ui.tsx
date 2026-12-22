@@ -1,6 +1,7 @@
 /** 本地网关页各标签共用的小组件与类型。 */
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { resetProgress } from "./quota-reset-progress";
 import { KeyRound, RefreshCw, Shuffle, Waypoints } from "lucide-react";
 import { t, tf } from "./i18n";
 import {
@@ -85,6 +86,7 @@ const AGENT_BRANDS: Record<string, string> = {
   "copilot-cli": "githubcopilot",
   "copilot-jetbrains": "githubcopilot",
   dsh: "deepseek-color",
+  cursor: "cursor",
   "command-code": "commandcode",
   hermes: "hermesagent",
   "kimi-code": "kimi-color",
@@ -120,11 +122,10 @@ export function agentIconIsColor(agent: string): boolean {
 }
 
 /**
- * 网关里 Agent 的图标。Codex 用 Codex 应用自己的彩色图标；Claude Code、Grok 只有黑色单色图，
- * 直接当 <img> 在深色主题里看不见，所以用遮罩按当前文字颜色绘制，跟随主题。
+ * 网关里 Agent 的图标。Codex、Claude Code、Grok 等单色图标用遮罩按当前文字颜色绘制，
+ * 深浅主题下都能看清且风格一致；带 -color 后缀的彩色品牌图原样渲染。
  */
 export function AgentIcon({ agent, className = "" }: { agent: string; className?: string }) {
-  if (agent === "codex") return <img alt="" className={className} src={AGENT_ICONS.codexApp} />;
   const url = AGENT_ICONS[agent];
   if (url && agentIconIsColor(agent)) return <img alt="" className={className} data-agent-icon={agent} src={url} />;
   // 通用 Agent 没有打包图标：用名字首字母。
@@ -251,6 +252,11 @@ export function QuotaBadge({ quota }: { quota: ProviderQuota }) {
 
 /** 官方实际返回的窗口；卡片与详情共用，未知读数不显示为恢复。 */
 export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600, trailing }: { quota: ProviderQuota; compact?: boolean; maxAgeSeconds?: number; trailing?: ReactNode }) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => tick(n => n + 1), 60000);
+    return () => window.clearInterval(timer);
+  }, []);
   const now = Date.now();
   const fresh = quota.updatedAtMs <= now && now - quota.updatedAtMs <= maxAgeSeconds * 1000;
   if (!quota.windows.length) {
@@ -264,11 +270,14 @@ export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600, trai
         const label = quotaWindowLabel(window);
         const known = quotaWindowFresh(quota, window, now, maxAgeSeconds);
         const used = Math.round(window.usedPercent);
+        const progress = resetProgress(window, now);
         const name = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d" : label.args.length ? tf(label.text, label.args) : t(label.text);
         const reading = (
           <span className="gw-quota-window" data-tone={!known ? "unknown" : used >= 90 ? "low" : used >= 70 ? "mid" : "ok"} key={index} title={reset ? tf("{0} 后重置", [reset]) : undefined}>
             <b>{name}</b>
-            <i aria-hidden="true" style={{ "--gw-quota": known ? `${Math.max(0, Math.min(100, used))}%` : "0%" } as CSSProperties} />
+            <i aria-hidden="true" style={{ "--gw-quota": known ? `${Math.max(0, Math.min(100, used))}%` : "0%" } as CSSProperties}>
+              {progress !== null && <span className="quota-time-marker" style={{ left: `${progress}%` }} />}
+            </i>
             <span>{known ? tf("已用 {0}%", [used]) : t("待刷新")}</span>
             {!compact && reset ? <small>{tf("{0} 后重置", [reset])}</small> : null}
           </span>

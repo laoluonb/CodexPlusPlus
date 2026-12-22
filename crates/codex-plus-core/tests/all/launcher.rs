@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use codex_plus_core::app_paths::{
     build_codex_executable, codex_app_version, derive_packaged_app_user_model_id,
     find_bundled_codex_cli, find_latest_codex_app_dir, find_latest_codex_app_dir_from_roots,
-    find_linux_codex_app, find_macos_codex_app, normalize_codex_app_path,
+    find_macos_codex_app, normalize_codex_app_path,
     resolve_codex_app_dir_with_saved, user_data_candidates_from,
 };
 use codex_plus_core::launcher::{
@@ -738,7 +738,7 @@ fn app_paths_linux_finds_codex_app_from_search_roots_avoiding_empty_opt() {
 
     let roots = vec![opt, usr_lib];
     assert_eq!(
-        find_linux_codex_app(&roots).as_deref(),
+        codex_plus_core::app_paths::find_linux_codex_app(&roots).as_deref(),
         Some(chatgpt_dir.as_path())
     );
 }
@@ -1101,13 +1101,6 @@ fn launcher_macos_open_command_appends_extra_codex_arguments_after_args() {
 #[test]
 fn ports_windows_falls_back_to_ephemeral_when_requested_is_busy() {
     let selected = select_platform_loopback_port_with(9229, true, |_| false, || 43001);
-
-    assert_eq!(selected, 43001);
-}
-
-#[test]
-fn ports_packaged_debug_falls_back_to_ephemeral_when_requested_is_busy() {
-    let selected = select_packaged_codex_debug_port_with(9229, |_| false, |_| false, || 43001);
 
     assert_eq!(selected, 43001);
 }
@@ -2197,7 +2190,9 @@ async fn launch_starts_helper_when_chat_protocol_proxy_is_enabled() {
             strip_image_generation_tool: false,
             strip_responses_image_detail: false,
             strip_responses_output_encrypted_content: false,
-            image_compress: false,
+            image_compress: Default::default(),
+            zstd_request_compression: false,
+            compaction_model: String::new(),
             disable_tool_search: false,
             pure_api_image_generation: false,
             auto_review_model: String::new(),
@@ -2210,6 +2205,7 @@ async fn launch_starts_helper_when_chat_protocol_proxy_is_enabled() {
             gateway_proxy: None,
             accounts: Vec::new(),
             account_id: String::new(),
+            ..RelayProfile::default()
         }],
         active_relay_id: "relay-chat".to_string(),
         ..BackendSettings::default()
@@ -2864,6 +2860,37 @@ async fn launch_exit_saves_failed_terminal_state_with_complete_error_chain() {
     assert_eq!(terminal.phase, None);
 }
 
+#[tokio::test]
+async fn updated_handover_exit_records_phase_in_status_store() {
+    let _state = crate::common::IsolatedTestState::new();
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("Codex.app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut hooks = FakeHooks::new(events);
+    hooks.wait_exit_kind = codex_plus_core::launcher::CodexExitKind::UpdatedHandover;
+    let handle = launch_and_inject_with_hooks(
+        LaunchOptions {
+            app_dir: Some(app_dir),
+            debug_port: 9229,
+            helper_port: 57321,
+            status_store: StatusStore::new(temp.path().join("latest-status.json")),
+            ..Default::default()
+        },
+        &hooks,
+    )
+    .await
+    .unwrap();
+    handle.wait_for_codex_exit().await.unwrap();
+    let terminal = handle.status_store.load_latest().unwrap().unwrap();
+    assert_eq!(terminal.status, "stopped");
+    assert_eq!(
+        terminal.phase.as_deref(),
+        Some(codex_plus_core::launcher::UPDATED_HANDOVER_PHASE)
+    );
+    assert!(terminal.message.contains("updating to a new process"));
+}
+
 #[derive(Clone)]
 struct FakeHooks {
     directory: Arc<tempfile::TempDir>,
@@ -2882,6 +2909,7 @@ struct FakeHooks {
     /// 模拟与占用/保留都无关的其他 bind 失败，验证错误原样冒泡。
     helper_bind_other_error: Option<String>,
     wait_error: bool,
+    wait_exit_kind: codex_plus_core::launcher::CodexExitKind,
     captured_launch_identity: Arc<Mutex<bool>>,
     record_identity_capture: bool,
     wait_until_exit: Option<Arc<tokio::sync::Notify>>,
@@ -2906,6 +2934,7 @@ impl FakeHooks {
             remaining_helper_bind_forbidden: Arc::new(Mutex::new(0)),
             helper_bind_other_error: None,
             wait_error: false,
+            wait_exit_kind: codex_plus_core::launcher::CodexExitKind::Stopped,
             captured_launch_identity: Arc::new(Mutex::new(false)),
             record_identity_capture: false,
             wait_until_exit: None,
@@ -3180,6 +3209,15 @@ impl LaunchHooks for FakeHooks {
             );
         }
         Ok(())
+    }
+
+    async fn wait_for_codex_exit_outcome(
+        &self,
+        launch: &CodexLaunch,
+        debug_port: u16,
+    ) -> anyhow::Result<codex_plus_core::launcher::CodexExitKind> {
+        self.wait_for_codex_exit(launch, debug_port).await?;
+        Ok(self.wait_exit_kind)
     }
 
     async fn shutdown_helper(&self, helper_port: u16) {

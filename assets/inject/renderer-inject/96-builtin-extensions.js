@@ -40,7 +40,7 @@
       { id: "history-turn-recovery", name: "历史轮次补全" },
       { id: "capacity-auto-retry", name: "容量不足自动重试", apply: codexPlusCapacityAutoRetryExtension },
       { id: "model-picker-groups", name: "模型分组", apply: codexPlusModelPickerGroupsExtension },
-      { id: "dream-skin", name: "梦皮主题", apply: codexPlusDreamSkinExtension },
+      { id: "dream-skin", name: "皮肤主题", apply: codexPlusDreamSkinExtension },
       { id: "plugin-market-unlock", name: "插件市场解锁", apply: codexPlusPluginMarketUnlockExtension },
       { id: "instance-identity", name: "多开身份提示", apply: codexPlusInstanceIdentityExtension },
       { id: "session-title-hook", name: "会话标题中间件", apply: codexPlusSessionTitleExtension },
@@ -71,7 +71,7 @@
       { id: "reported-usage-compaction", name: "按上报用量判断压缩（实验）" },
       { id: "reasoning-collapse", name: "第三方模型回答完自动折叠过程" },
       { id: "disable-work-view", name: "纯 API 模式禁用 Work 视图" },
-      { id: "force-chinese-locale", name: "强制中文界面" },
+      { id: "force-chinese-locale", name: "Codex 界面语言" },
       { id: "native-browser-identification", name: "原生 Edge / Chrome 请求标识兼容" },
       { id: "standalone-quota-unlock", name: "官方额度解锁" },
     ];
@@ -190,8 +190,36 @@
   }
 
   /** 梦皮主题：主界面重建时补皮肤，设置变了就重装或清理；Codex++ 设置页里的「皮肤」分区也由它登记。 */
+  let detachCodexPlusDreamSkinRuntime = null;
   function codexPlusDreamSkinExtension(ctx) {
-    codexPlusAlignWith(ctx, refreshDreamSkin, { settings: "heartbeat", scan: "deferred" });
+    // 未安装时只留下本地安装入口。运行时是宿主按设置拼入的独立模块。
+    if (typeof refreshDreamSkin === "function") {
+      const run = () => {
+        if (typeof codexPlusBackendSettings !== "undefined" && codexPlusBackendSettings.codexAppDreamSkinInstalled === false
+            && !codexPlusBackendSettings.codexAppDreamSkinEnabled) {
+          detachCodexPlusDreamSkinRuntime?.();
+          return;
+        }
+        runScanStep(refreshDreamSkin);
+      };
+      const off = [ctx.onScan(refreshDreamSkin), ctx.on("settings/loaded", run), ctx.on("settings/changed", run)];
+      detachCodexPlusDreamSkinRuntime = () => {
+        for (const stop of off.splice(0)) stop();
+        detachCodexPlusDreamSkinRuntime = null;
+        if (typeof cleanupDreamSkin !== "function" || window.__CODEX_PLUS_CLEAR_DREAM_SKIN__ !== cleanupDreamSkin) return;
+        runScanStep(cleanupDreamSkin);
+        delete window.__CODEX_PLUS_CLEAR_DREAM_SKIN__;
+        delete window.__CODEX_PLUS_APPLY_DREAM_SKIN__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_RUNTIME_REVISION__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_ART__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_ART_SIGNATURE__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_THEME__;
+      };
+      ctx.effect(() => {
+        run();
+        return () => { if (off.length) run(); };
+      });
+    }
     ctx.registerSettingsSection({ id: "dream-skin", title: "皮肤", order: 40, render: codexPlusDreamSkinPageRender });
   }
 
@@ -202,10 +230,12 @@
 
   /**
    * 按设置开关注册 / 撤销一项会话行操作（只用公开 ctx 接口）：读到、改了设置时重新判断，开着就注册、关了就撤销。
+   * 后端设置尚未返回时不提前按本地默认值注册，避免后台已关闭时启动 / 重注入先装再撤（#3686）。
    */
   function codexPlusRowActionWhen(ctx, enabled, definition) {
     let dispose = null;
     const sync = () => {
+      if (typeof codexPlusBackendSettingsLoaded === "undefined" || codexPlusBackendSettingsLoaded !== true) return;
       const wanted = !!enabled();
       if (wanted && !dispose) dispose = ctx.registerRowAction(definition, { id: definition.id });
       else if (!wanted && dispose) {
@@ -287,6 +317,21 @@
     ctx.onScan(() => scheduleThreadScrollSync());
     let enabled = threadScrollRestoreEnabled();
     let disabled = codexPlusBackendSettingsLoaded && codexPlusBackendSettings.codexAppThreadScrollRestore === false;
+    // 按会话（threadId/conversationId）记录流式输出窗口，避免多对话串台：
+    // turn/started 与每个增量/条目事件刷新宽限期，item/started、item/completed、error
+    // 覆盖推理与工具调用阶段（可能远超 12 秒无 agentMessage/delta），turn/completed 立即结束。
+    // 新 turn 开始时清除该会话残留的恢复定时器与恢复锁，防止短回合后残留定时器拽回旧位置。
+    const markTurnActive = (params) => markThreadScrollTurnActive(codexEventThreadKey(params));
+    ctx.on("codex/turn/started", (params) => {
+      const key = codexEventThreadKey(params);
+      clearThreadScrollRestoreForTurnStart(key);
+      markThreadScrollTurnActive(key);
+    });
+    ctx.on("codex/item/started", markTurnActive);
+    ctx.on("codex/item/agentMessage/delta", markTurnActive);
+    ctx.on("codex/item/completed", markTurnActive);
+    ctx.on("codex/error", markTurnActive);
+    ctx.on("codex/turn/completed", (params) => clearThreadScrollTurnActive(codexEventThreadKey(params)));
     const onSettings = () => {
       const nextEnabled = threadScrollRestoreEnabled();
       if (enabled && !nextEnabled) {

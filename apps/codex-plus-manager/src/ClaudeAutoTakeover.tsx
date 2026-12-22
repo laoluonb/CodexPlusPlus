@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility";
 import { Plug } from "lucide-react";
 import { CxBadge, CxRow, CxStatusIcon } from "./cx-layout";
+import { Switch } from "./gateway-ui";
 import { Menu, MenuItem } from "./ManagementPages";
 import { t, tf } from "./i18n";
 import { announceBackendSettingsChanged } from "./settings-events";
@@ -105,15 +107,36 @@ export function ClaudeAutoTakeoverRow({
 
   useEffect(() => {
     let cancelled = false;
+    let timer: number | undefined;
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
     const load = () => void invoke<ClaudeAutoTakeoverResult>(CLAUDE_AUTO_TAKEOVER_COMMANDS.load)
       .then((result) => { if (!cancelled) setState(result); })
       .catch(() => {});
     load();
     if (!enabled) return () => { cancelled = true; };
-    const timer = window.setInterval(load, POLL_MS);
+    const startTimer = () => {
+      if (timer === undefined && isWindowVisible()) {
+        timer = window.setInterval(() => { if (isWindowVisible()) load(); }, POLL_MS);
+      }
+    };
+    const unsubscribe = subscribeWindowVisibility((visible) => {
+      if (visible) {
+        load();
+        startTimer();
+      } else {
+        clearTimer();
+      }
+    });
+    startTimer();
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      clearTimer();
+      unsubscribe();
     };
   }, [enabled]);
 
@@ -239,17 +262,12 @@ export function ClaudeAutoTakeoverRow({
           <MenuItem disabled={busy} onClick={() => void run(CLAUDE_AUTO_TAKEOVER_COMMANDS.load)}>{t("刷新状态")}</MenuItem>
         </Menu>
       ) : null}
-      <label className="switch-row compact relay-master-switch relay-master-switch-compact">
-        <input
-          aria-label={t("开启 Claude 自动接管")}
-          checked={enabled}
-          disabled={!state || busy}
-          onChange={(event) => void toggle(event.currentTarget.checked)}
-          type="checkbox"
-        />
-        <span>{t("自动接管")}</span>
-        <ToggleVisual />
-      </label>
+      <Switch
+        disabled={!state || busy}
+        label={t("开启 Claude 自动接管")}
+        on={enabled}
+        onToggle={() => void toggle(!enabled)}
+      />
     </CxRow>
   );
 }

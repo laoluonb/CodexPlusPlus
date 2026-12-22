@@ -3,6 +3,8 @@ import { describe, it } from "node:test";
 import { isValidAutoCompactPercent, normalizeAutoCompactEditing, normalizeAutoCompactPercent } from "./auto-compact.ts";
 import {
   builtinEntryToImportDocument,
+  synchronizeModelMetadataLiteSupport,
+  synchronizeModelMetadataImageSupport,
   builtinMetadataQueryState,
   builtinRowBackfillValue,
   cancelActiveImportDraft,
@@ -16,6 +18,9 @@ import {
   metadataMatchesBuiltin,
   metadataSourceTags,
   modelMetadataKey,
+  modelToolMode,
+  setModelToolMode,
+  synchronizeModelMetadataToolMode,
   parseModelRowName,
   modelSlugFromRowName,
   normalizeTokenCountInput,
@@ -34,6 +39,21 @@ import {
 } from "./model-metadata.ts";
 
 describe("model metadata helpers", () => {
+  it("changes tool mode only for the selected model and does not inherit a borrowed template", () => {
+    const base = { one: { display_name: "A", supports_search_tool: true }, two: { tool_mode: "direct" } };
+    const updated = setModelToolMode(JSON.stringify(base), "One[1M]", "code_mode_only");
+    assert.equal(modelToolMode(parseModelMetadataMap(updated).one), "code_mode_only");
+    assert.deepEqual(parseModelMetadataMap(setModelToolMode(updated, "ONE", "inherit")), base);
+    const original = { models: [{ slug: "one", custom: 42 }, { slug: "two", tool_mode: "direct" }] };
+    const draft = synchronizeModelMetadataToolMode(JSON.stringify(original), "one", "direct");
+    assert.equal(draft?.preview.metadata.tool_mode, "direct");
+    assert.deepEqual(JSON.parse(synchronizeModelMetadataToolMode(draft!.document, "one", "inherit")!.document), original);
+    assert.equal(synchronizeModelMetadataToolMode("invalid", "one", "direct"), null);
+    assert.equal(parseModelMetadataDocument('{"slug":"one","tool_mode":"unknown"}', "one").ok, false);
+    const template = builtinEntryToImportDocument({ slug: "one", tool_mode: "code_mode_only" });
+    assert.ok(!template.includes("tool_mode"));
+  });
+
   it("metadata map keys normalize suffixes and casing across every mutation", () => {
     const initial = JSON.stringify({ "DeepSeek-V4-Pro[1M]": { temperature: 0.2 } });
     const normalized = parseModelMetadataMap(initial);
@@ -726,6 +746,38 @@ describe("model metadata helpers", () => {
     assert.strictEqual(JSON.parse(limits!).models[0].auto_compact_token_limit, 409600);
   });
 
+  it("图像输入覆盖可保存、可撤销，保留音频、Lite 和其他模型", () => {
+    const slug = "gpt-6.3-astra";
+    const builtin = builtinEntryToImportDocument({ slug, input_modalities: ["text", "audio"], base_instructions: "template" });
+    const edit = synchronizeModelMetadataImageSupport(builtin, slug, "supported", builtin)!;
+    assert.deepEqual(edit.preview.metadata, { input_modalities: ["text", "audio", "image"] });
+    assert.equal(synchronizeModelMetadataImageSupport(edit.document, slug, "inherit", builtin)?.document, builtin);
+    const existing = JSON.stringify({ models: [{ slug, input_modalities: ["text", "image"], use_responses_lite: true }, { slug: "other" }] });
+    const next = synchronizeModelMetadataImageSupport(existing, slug, "unsupported", builtin)!;
+    assert.deepEqual(next.preview.metadata, { input_modalities: ["text"], use_responses_lite: true });
+    assert.deepEqual(JSON.parse(next.document).models[1], { slug: "other" });
+  });
+
+  it("内置 Lite 值不是逐模型覆盖，显式选择只写 Lite，继承可撤销", () => {
+    const slug = "gpt-6.3-astra";
+    const entry = { slug, use_responses_lite: true, base_instructions: "template", context_window: 128000 };
+    const document = builtinEntryToImportDocument(entry, slug);
+    const parsed = parseModelMetadataDocument(document, slug);
+    assert.ok(parsed.ok);
+    assert.strictEqual(parsed.value.metadata.use_responses_lite, undefined);
+    assert.strictEqual(entry.use_responses_lite, true);
+    for (const mode of ["supported", "unsupported"] as const) {
+      const edit = synchronizeModelMetadataLiteSupport(document, slug, mode, document);
+      assert.ok(edit);
+      assert.deepStrictEqual(edit.preview.metadata, { use_responses_lite: mode === "supported" });
+      assert.strictEqual(metadataMatchesBuiltin(edit.preview.documentEntry, parsed.value.documentEntry), false);
+      const reset = synchronizeModelMetadataLiteSupport(edit.document, slug, "inherit", document);
+      assert.ok(reset);
+      assert.strictEqual(reset.document, document);
+      assert.ok(metadataMatchesBuiltin(reset.preview.documentEntry, parsed.value.documentEntry));
+    }
+  });
+
   it("metadataMatchesBuiltin 全字段等价：窗口/压缩偏离内置值同样算编辑", () => {
     const base = { display_name: "Kimi K3", prefer_websockets: false, context_window: 1_048_576 };
     // 内容一致（键顺序无关）→ 内置复刻
@@ -938,6 +990,8 @@ describe("model metadata helpers", () => {
     assert.strictEqual(draft.originalSlug, "GPT-5.6-SOL[1M]");
     assert.ok(!("canonicalSlug" in draft), "canonicalSlug 双轨应已删除");
     const edited = updateActiveImportDraft(draft, { document: "{}" });
+    assert.strictEqual(draft.originalDocument, draft.document);
+    assert.notStrictEqual(edited.originalDocument, edited.document);
     assert.strictEqual(edited.originalSlug, "GPT-5.6-SOL[1M]", "编辑文档不得污染兜底身份");
     const cancelled = cancelActiveImportDraft(edited);
     assert.deepStrictEqual(cancelled.rowPatch, { window: "1000000", autoCompact: "80%" });

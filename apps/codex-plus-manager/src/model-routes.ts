@@ -19,7 +19,8 @@ export type RelayModelRouteProfile = {
   stripImageGenerationTool?: boolean;
   stripResponsesImageDetail?: boolean;
   stripResponsesOutputEncryptedContent?: boolean;
-  imageCompress?: boolean;
+  imageCompress?: import("./compat-toggle-options").ImageCompression;
+  zstdRequestCompression?: boolean;
   pureApiImageGeneration?: boolean;
   modelMetadata?: string;
   modelRoutes?: RelayModelRoute[];
@@ -145,9 +146,18 @@ export function stripResponsesOutputEncryptedContentEnabled(
 
 /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG；不限协议，聚合与官方直连不处理。 */
 export function imageCompressEnabled(
-  profile: Pick<RelayModelRouteProfile, "relayMode" | "officialMixApiKey" | "imageCompress">,
+  profile: Pick<RelayModelRouteProfile, "relayMode" | "officialMixApiKey" | "imageCompress" | "protocol">,
 ): boolean {
-  return profile.imageCompress === true
+  return (profile.imageCompress === true || (profile.imageCompress === "history" && profile.protocol === "responses"))
+    && profile.relayMode !== "aggregate"
+    && (profile.relayMode !== "official" || profile.officialMixApiKey);
+}
+
+/** 上游 Zstd 请求体压缩（#3578）：转发 HTTP JSON 请求体前以 Zstd 无损压缩；聚合与官方直连不处理。 */
+export function zstdRequestCompressionEnabled(
+  profile: Pick<RelayModelRouteProfile, "relayMode" | "officialMixApiKey" | "zstdRequestCompression">,
+): boolean {
+  return profile.zstdRequestCompression === true
     && profile.relayMode !== "aggregate"
     && (profile.relayMode !== "official" || profile.officialMixApiKey);
 }
@@ -176,6 +186,7 @@ export function settingsRequireLocalHelper(settings: RelayModelRouteSettings): b
     || stripResponsesImageDetailEnabled(active)
     || stripResponsesOutputEncryptedContentEnabled(active)
     || imageCompressEnabled(active)
+    || zstdRequestCompressionEnabled(active)
     || pureApiImageGenerationEnabled(active)
     || normalizeRelayModelRoutes(active.modelRoutes).some(
       (route) => Boolean(route.model.trim() && route.targetRelayId.trim()),

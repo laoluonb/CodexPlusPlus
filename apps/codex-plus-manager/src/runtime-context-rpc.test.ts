@@ -15,6 +15,7 @@ function runtime() {
   const state = {
     enabled: true,
     startFailure: "",
+    preloadFailure: "",
     refreshFailure: "",
     gatewayEnabled: false,
     gatewayFailure: "",
@@ -67,20 +68,30 @@ function runtime() {
   };
   const create = new Function("window", "codexPlusExtensionListeners", "codexPlusExtensionInterceptors",
     "codexPlusRunWaterfall", "codexPlusMarkExtensionFailure", "showToast", "codexPerModelContextEnabled",
-    "prepareCodexThreadContextStart", "codexPlusAppServerClient", "refreshCodexThreadModelBeforeTurn",
+    "prepareCodexThreadContextStart", "preloadCodexThreadColdContext", "noteCodexThreadRuntimeContext", "codexPlusAppServerClient", "refreshCodexThreadModelBeforeTurn",
     "codexGatewayRecoveryEnabled", "prepareCodexGatewayReconnect",
     "runCodexPlusExtensionCallback", "codexPlusRpcMiddlewareTimeoutMsOverride",
     `${source}\nreturn { decode: codexPlusRpcDecode, install: installCodexPlusRpcFrameInterceptor };`);
   const listeners = new Map();
+  const notedContexts: any[] = [];
   const install = (catalog?: Map<string, number>) => create(window, listeners, interceptors, (_name: string, value: any) => state.chain(value),
     (_key: string, message: string) => failures.push(message), (message: string) => toasts.push(message),
     () => state.enabled,
     async (method: string, params: any, hostId: string) => {
       calls.push({ method: "prepare", requestMethod: method, params, hostId });
       if (state.startFailure) throw new Error(state.startFailure);
-      const contextWindow = catalog?.get(params.collaborationMode.settings.model) ?? 262144;
+      const contextWindow = catalog?.get(params.collaborationMode?.settings?.model) ?? 262144;
       return { ...params, config: { ...params.config, model_context_window: contextWindow,
         model_auto_compact_token_limit: Math.floor(contextWindow * 0.9) } };
+    },
+    async (params: any, hostId: string, sendRequest: any) => {
+      calls.push({ method: "preload", params, hostId });
+      if (state.preloadFailure) throw new Error(state.preloadFailure);
+      await sendRequest("thread/read", { threadId: params.conversationId || params.threadId, includeTurns: false }, { timeoutMs: 5000 });
+      return true;
+    },
+    (method: string, params: any, result: any, hostId: string) => {
+      notedContexts.push({ method, params, result, hostId });
     },
     async (hostId: string) => {
       assert.equal(hostId, "local");
@@ -114,7 +125,7 @@ function runtime() {
     target.postMessage(["push", ["pipeline", receiver, ["subscribe"], [{
       type: "notification", key: { hostId }, methods: [["turn/completed"]], listener: ["export", -3],
     }]]]);
-  return { api, install, window, port, sent, received, calls, state, toasts, failures, listeners, interceptors, subscribe, settle };
+  return { api, install, window, port, sent, received, calls, notedContexts, state, toasts, failures, listeners, interceptors, subscribe, settle };
 }
 
 function startFrame(receiver = -19): Frame {
@@ -240,6 +251,27 @@ describe("runtime context through host RPC", () => {
     assert.equal(env.calls[3].params.threadId, "thread");
     assert.equal(env.calls[4].params.config.model_context_window, 262144);
     assert.deepEqual(env.sent[0], ["resolve", 7, { ...frame[2], conversationId: ["promise", -0.25] }]);
+    assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
+  });
+
+  it("lets a same-port interrupt through while the next turn waits for context", async () => {
+    const env = runtime();
+    let resume!: () => void;
+    env.state.resumeWait = new Promise<void>((resolve) => { resume = resolve; });
+    env.subscribe("local");
+    env.port.postMessage(turnFrame());
+    try {
+      await env.settle();
+      assert.equal(env.calls.at(-1)?.method, "resumeThread");
+      const interrupt: Frame = ["push", ["pipeline", -19, ["sendRequest"],
+        ["turn/interrupt", { threadId: "thread", turnId: "running" }]]];
+      env.port.postMessage(interrupt);
+      assert.deepEqual(env.sent.at(-1), interrupt);
+      assert.equal(env.sent.some((frame) => frame[0] === "resolve" && frame[1] === -0.25), false);
+    } finally {
+      resume();
+      await env.settle();
+    }
     assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
   });
 
@@ -516,5 +548,109 @@ describe("runtime context through host RPC", () => {
     resume();
     await env.settle();
     assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
+  });
+
+  it("notes runtime context on local thread/fork, thread/start and startConversation replies (#3615)", async () => {
+    const env = runtime();
+    env.subscribe("local");
+
+    env.port.postMessage(["push", ["pipeline", -19, ["sendRequest"], [
+      "thread/fork", { threadId: "parent-1", model: "supplier/model" },
+    ]]]);
+    await env.settle();
+    const forkReply: Frame = ["resolve", 2, { thread: { id: "side-1" } }];
+    env.port.dispatchEvent(new env.window.MessageEvent("message", { data: forkReply }));
+    assert.equal(env.notedContexts.length, 1);
+    assert.equal(env.notedContexts[0].method, "thread/fork");
+    assert.equal(env.notedContexts[0].params.config?.model_context_window, 262144);
+    assert.deepEqual(env.notedContexts[0].result, { thread: { id: "side-1" } });
+    assert.equal(env.notedContexts[0].hostId, "local");
+
+    env.port.postMessage(startFrame());
+    await env.settle();
+    const startReply: Frame = ["resolve", 3, { status: "created", conversationId: "new-1" }];
+    env.port.dispatchEvent(new env.window.MessageEvent("message", { data: startReply }));
+    assert.equal(env.notedContexts.length, 2);
+    assert.equal(env.notedContexts[1].method, "thread/start");
+    assert.equal(env.notedContexts[1].params.config?.model_context_window, 262144);
+    assert.deepEqual(env.notedContexts[1].result, { thread: { id: "new-1" } });
+    assert.equal(env.notedContexts[1].hostId, "local");
+
+    // 失败回包不记录上下文签名。
+    env.port.postMessage(["push", ["pipeline", -19, ["sendRequest"], [
+      "thread/fork", { threadId: "parent-2", model: "supplier/model" },
+    ]]]);
+    await env.settle();
+    env.port.dispatchEvent(new env.window.MessageEvent("message", { data: ["reject", 4, ["error", "Error", "fork failed"]] }));
+    assert.equal(env.notedContexts.length, 2);
+  });
+
+  it("injects cold context config and notes reply on local resumeThread and sendRequest(thread/resume) (#3837)", async () => {
+    const env = runtime();
+    env.subscribe("local");
+
+    env.port.postMessage(["push", ["pipeline", -19, ["resumeThread"], [{ threadId: "cold-1" }]]]);
+    await env.settle();
+    const prepare1 = env.calls.find((call) => call.method === "prepare" && call.requestMethod === "thread/resume");
+    assert.ok(prepare1, "resumeThread must invoke prepareCodexThreadContextStart('thread/resume', ...)");
+    const resolved1 = env.sent.find((frame) => frame[0] === "resolve" && frame[1] === -0.25);
+    assert.equal(resolved1?.[2]?.config?.model_context_window, 262144);
+    env.port.dispatchEvent(new env.window.MessageEvent("message", { data: ["resolve", 2, { model: "supplier/model", thread: { id: "cold-1" } }] }));
+    assert.equal(env.notedContexts.length, 1);
+    assert.equal(env.notedContexts[0].method, "thread/resume");
+    assert.equal(env.notedContexts[0].params.config?.model_context_window, 262144);
+
+    env.port.postMessage(["push", ["pipeline", -19, ["sendRequest"], ["thread/resume", { threadId: "cold-2" }]]]);
+    await env.settle();
+    const resolved2 = env.sent.find((frame) => frame[0] === "resolve" && frame[1] === -1.25);
+    assert.equal(resolved2?.[2]?.config?.model_context_window, 262144);
+    env.port.dispatchEvent(new env.window.MessageEvent("message", { data: ["resolve", 3, { model: "supplier/model", thread: { id: "cold-2" } }] }));
+    assert.equal(env.notedContexts.length, 2);
+    assert.equal(env.notedContexts[1].method, "thread/resume");
+    assert.equal(env.notedContexts[1].params.threadId, "cold-2");
+  });
+
+  it("preloads cold context before local resumeConversation and stays fail-open on preload error (#3837)", async () => {
+    const env = runtime();
+    env.subscribe("local");
+
+    env.port.postMessage(["push", ["pipeline", -19, ["resumeConversation"], [{ conversationId: "conv-1", intent: "open" }]]]);
+    await env.settle();
+    assert.equal(env.calls[0]?.method, "preload");
+    assert.equal(env.calls[0]?.params?.conversationId, "conv-1");
+    assert.equal(env.calls[1]?.method, "thread/read");
+    const resolved1 = env.sent.find((frame) => frame[0] === "resolve" && frame[1] === -0.25);
+    assert.deepEqual(resolved1?.[2], { conversationId: "conv-1", intent: "open" });
+
+    // 预加载抛错时不能卡死或拒绝打开会话，必须 fail-open 放行原参数。
+    env.state.preloadFailure = "catalog unavailable";
+    env.port.postMessage(["push", ["pipeline", -19, ["resumeConversation"], [{ conversationId: "conv-2", intent: "view" }]]]);
+    await env.settle();
+    const resolved2 = env.sent.find((frame) => frame[0] === "resolve" && frame[1] === -1.25);
+    assert.deepEqual(resolved2?.[2], { conversationId: "conv-2", intent: "view" });
+  });
+
+  it("skips cold context gate for already-configured, excludeTurns, remote, or disabled resumes (#3837)", () => {
+    const env = runtime();
+    env.subscribe("local");
+    env.subscribe("remote", -20);
+
+    const configured: Frame = ["push", ["pipeline", -19, ["resumeThread"], [{ threadId: "t1", config: { model_context_window: 262144 } }]]];
+    env.port.postMessage(configured);
+    assert.equal(env.sent.at(-1), configured);
+
+    const excluded: Frame = ["push", ["pipeline", -19, ["sendRequest"], ["thread/resume", { threadId: "t2", excludeTurns: true }]]];
+    env.port.postMessage(excluded);
+    assert.equal(env.sent.at(-1), excluded);
+
+    const remote: Frame = ["push", ["pipeline", -20, ["resumeConversation"], [{ conversationId: "t3", intent: "open" }]]];
+    env.port.postMessage(remote);
+    assert.equal(env.sent.at(-1), remote);
+
+    env.state.enabled = false;
+    const disabled: Frame = ["push", ["pipeline", -19, ["resumeConversation"], [{ conversationId: "t4", intent: "open" }]]];
+    env.port.postMessage(disabled);
+    assert.equal(env.sent.at(-1), disabled);
+    assert.equal(env.calls.length, 0);
   });
 });

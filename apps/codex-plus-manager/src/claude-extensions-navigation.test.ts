@@ -13,6 +13,7 @@ import {
   type ExtensionHost,
 } from "./extension-host-model.ts";
 import { defaultMarketSort, marketEmptyState, parseMarketTime, sortMarketScripts } from "./script-market-model.ts";
+import { installedExtensions, extensionImages } from "./extension-ecosystem-model.ts";
 import { readAppSource } from "./app-source.test-helper.ts";
 
 const text = readAppSource();
@@ -56,7 +57,7 @@ type Element = { type: string | ((...args: any[]) => any); props: Record<string,
 function elements(node: any): Element[] {
   if (!node || typeof node !== "object") return [];
   if (Array.isArray(node)) return node.flatMap(elements);
-  return [node, ...elements(node.props?.children)];
+  return [node, ...elements(node.props?.children), ...elements(node.props?.primary), ...elements(node.props?.coverBadge)];
 }
 
 function elementText(node: any): string {
@@ -197,10 +198,10 @@ function extensionHarness() {
       }];
     },
     useMemo: (compute: () => unknown) => compute(),
-    // 打开页面时市场还没读过就自动读一次：记下调用，渲染时不执行副作用。
     useEffect: () => undefined,
     claudeParts, extensionEnabledForHost, extensionHostForTool, extensionsForHost, extensionStateForHost,
-    defaultMarketSort, marketEmptyState, parseMarketTime, sortMarketScripts,
+    defaultMarketSort, marketEmptyState, parseMarketTime, sortMarketScripts, installedExtensions, extensionImages,
+    githubAvatar: (repo: string) => repo,
     formatMarketUpdatedAt: (value: string) => value,
   });
   vm.runInContext(transpile(`const ${declaration("extensionCapabilities").getText(app)};\n${source}`), context);
@@ -252,7 +253,7 @@ function extensionScreenProps(h: ReturnType<typeof extensionHarness>, host: Exte
     market: {
       market: {
         scripts: [{ id: "market-codex", name: "Codex script", tags: [], installed: false }],
-        packages: [{ id: "curated-codex" }],
+        packages: [{ id: "curated-codex", repo: "owner/curated-codex" }],
       },
     },
   };
@@ -324,18 +325,20 @@ test("切换回 Codex 保留原市场和本地列表，包括只声明旧能力�
   const h = extensionHarness();
   let props = extensionScreenProps(h, "codex");
   let nodes = elements(h.render("UserScriptsScreen", props));
-  assert.ok(nodes.some((node) => node.type === "CuratedPackagesSection"));
+  const merged = nodes.find((node) => node.type === "CommunityExtensionsPanel")!.props.merged;
+  assert.equal(merged({}).type, "CuratedPackagesSection");
   assert.ok(nodes.some((node) => node.type === "ExtensionCreatorCard"));
   // 「下次启动跳过拓展」收进三点菜单，仍然读写同一个设置。
   const skip = nodes.find((node) => node.type === "MenuItem" && elementText(node) === "下次启动跳过拓展");
   assert.ok(skip);
   assert.equal(skip.props.checked, true);
   assert.ok(nodes.some((node) => node.type === "button" && elementText(node).includes("热重载拓展")));
-  // 来源筛选是一排胶囊（精选 / 社区 / 本地 / 我发布的 / dsh 插件）。
+  // 来源筛选是一排胶囊（市场 / 本地 / 我发布的 / dsh 插件），精选与社区合在「市场」。
   const filters = nodes.find((node) => node.type === "CxFilters");
   assert.ok(filters);
-  assert.deepEqual(Array.from(filters.props.items, (item: { id: string }) => item.id), ["market", "community", "local", "mine", "dsh"]);
+  assert.deepEqual(Array.from(filters.props.items, (item: { id: string }) => item.id), ["market", "local", "mine", "dsh"]);
   assert.equal(filters.props.value, "market");
+  assert.ok(nodes.some((node) => node.type === "CommunityExtensionsPanel"));
   filters.props.onChange("local");
   nodes = elements(h.render("UserScriptsScreen", props));
   assert.deepEqual(nodes.filter((node) => node.type === h.context.ScriptRow).map((node) => node.props.script.key), [
@@ -345,7 +348,7 @@ test("切换回 Codex 保留原市场和本地列表，包括只声明旧能力�
   h.render("UserScriptsScreen", props);
   nodes = elements(h.render("UserScriptsScreen", { ...props, host: "codex" }));
   assert.ok(nodes.some((node) => node.type === "BuiltinExtensionsSummary"));
-  assert.equal(nodes.some((node) => node.type === "CuratedPackagesSection"), false, "返回 Codex 保留原先本地页签");
+  assert.equal(nodes.some((node) => node.type === "CommunityExtensionsPanel"), false, "返回 Codex 保留原先本地页签");
 });
 
 test("精选市场完成空响应或调用失败后结束加载，并可直接重试", () => {
@@ -353,17 +356,17 @@ test("精选市场完成空响应或调用失败后结束加载，并可直接�
   const props = extensionScreenProps(h, "codex");
   const section = (overrides: object) => {
     const nodes = elements(h.render("UserScriptsScreen", { ...props, ...overrides }));
-    return { nodes, empty: nodes.find((node) => node.type === "CuratedPackagesSection")!.props.emptyText };
+    return { nodes, notice: nodes.find((node) => node.props.className === "community-ext-notice") };
   };
-  assert.equal(section({ market: null, marketError: "" }).empty, "正在读取拓展市场…");
+  assert.equal(section({ market: null, marketError: "" }).notice, undefined);
   const empty = section({ market: { status: "ok", market: { scripts: [], packages: [] } }, marketError: "" });
-  assert.equal(empty.empty, "暂无精选拓展，可查看社区或本地拓展。");
+  assert.ok(empty.notice);
   const failed = section({ market: null, marketError: "connection timed out" });
-  assert.equal(failed.empty, "connection timed out");
+  assert.match(elementText(failed.notice!), /connection timed out/);
   const retry = failed.nodes.find((node) => node.type === "button" && elementText(node) === "刷新列表");
   assert.ok(retry);
   retry.props.onClick();
-  assert.deepEqual(h.calls, [["refreshScriptMarket", false, false, true]]);
+  assert.deepEqual(h.calls, [["refreshScriptMarket", false, true]]);
 });
 
 test("总开关读取和写入当前宿主，不复用另一个宿主的设置", () => {
@@ -431,7 +434,7 @@ test("Claude 行按页面部分显示：刷新后生效、已加载、加载失�
   // 页面回报的结果：用的是 Claude 页面里的报错，不是 Codex 的。
   const status = (extra: object) => ({ status: "loaded", error: "", unsupported: [], loadedAt: "", ...extra });
   state = stateOf({ script: withPage(false), pageStatus: status({}) });
-  assert.equal(state?.props["data-state"], "loaded");
+  assert.equal(state, undefined, "成功加载时只显示状态点，不覆盖来源徽标");
   state = stateOf({ script: withPage(false), pageStatus: status({ status: "failed", error: "CLAUDE_PAGE_ERROR" }) });
   assert.equal(state?.props["data-state"], "failed");
   assert.match(String(state?.props.title), /CLAUDE_PAGE_ERROR/);
@@ -535,18 +538,18 @@ test("Codex 保存动作默认省略 host 参数并保留热重载", async () =>
     await row.context.setUserScriptEnabled("user:both", false, host);
     assert.deepEqual(row.requests, [{ command: "set_user_script_enabled", payload: { key: "user:both", enabled: false } }]);
     assert.ok(row.events.includes("reload"));
-    assert.ok(row.events.includes("refresh"));
+    assert.ok(!row.events.includes("refresh"));
     assert.equal(row.state.form, row.draft);
     assert.equal(row.memo.status, row.originalMemo);
   }
 });
 
-test("Codex 单项开关在热重载待确认时不立即覆盖运行状态", async () => {
+test("Codex 单项开关直接采用热重载结果，不重复扫描或覆盖待确认状态", async () => {
   for (const reloadStatus of ["ok", "failed", "warning"]) {
     const h = extensionActionHarness(extensionActionResult(false), reloadStatus);
     await h.context.setUserScriptEnabled("user:both", false, "codex");
     assert.ok(h.events.includes("reload"));
-    assert.equal(h.events.includes("refresh"), reloadStatus !== "warning");
+    assert.ok(!h.events.includes("refresh"));
   }
 });
 
@@ -723,9 +726,58 @@ test("「刷新列表」强制重新下载市场清单，其余刷新走缓存",
   assert.ok(refresh);
   refresh.props.onClick();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(h.calls, [["refreshScriptMarket", false, false, true], ["refreshCurrent"]]);
+  assert.deepEqual(h.calls, [["refreshScriptMarket", false, true], ["refreshUserScriptInventory"]]);
   // 后端：force 省略时为 false（用缓存）。
   const commands = readFileSync(new URL("../src-tauri/src/commands.rs", import.meta.url), "utf8");
   assert.match(commands, /pub async fn refresh_script_market\(force: Option<bool>\)[^{]*\{\s*match script_market::cached_market_manifest\(force\.unwrap_or\(false\)\)/);
   assert.match(text, /call<ScriptMarketResult>\("refresh_script_market", \{ force \}\)/);
+});
+
+test("市场页签切回时复用已有清单并静默检查更新，重复点当前页签不刷新", () => {
+  const h = extensionHarness();
+  const props = extensionScreenProps(h, "codex");
+  const render = () => elements(h.render("UserScriptsScreen", props));
+  render().find((node) => node.type === "CxFilters")!.props.onChange("local");
+  render().find((node) => node.type === "CxFilters")!.props.onChange("market");
+  const nodes = render();
+  const market = nodes.find((node) => node.type === "CommunityExtensionsPanel")!;
+  assert.equal(market.props.merged({}).props.packages[0], props.market.market.packages[0]);
+  nodes.find((node) => node.type === "CxFilters")!.props.onChange("market");
+  assert.deepEqual(h.calls, [["refreshScriptMarket", true]]);
+});
+
+test("社区列表重进合并请求，强制刷新后不接受迟到的旧数据，内容未变不重建", async () => {
+  const source = readFileSync(new URL("./CommunityExtensionsPanel.tsx", import.meta.url), "utf8");
+  const file = ts.createSourceFile("CommunityExtensionsPanel.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const panel = file.statements.find((s): s is ts.FunctionDeclaration => ts.isFunctionDeclaration(s) && s.name?.text === "CommunityExtensionsPanel")!;
+  const declarations = [...file.statements, ...panel.body!.statements].filter(ts.isVariableStatement)
+    .filter((s) => ["cachedListing", "pendingListing", "listingRevision", "load"].includes(s.declarationList.declarations[0].name.getText(file)));
+  const requests: Array<(value: object) => void> = [];
+  const updates: object[] = [];
+  const loading: boolean[] = [];
+  const context = vm.createContext({
+    request: () => new Promise<object>((resolve) => requests.push(resolve)),
+    useCallback: (f: unknown) => f,
+    setListing: (value: object) => updates.push(value),
+    setLoading: (value: boolean) => loading.push(value),
+    setError: (error: string) => assert.equal(error, ""),
+    errorText: String,
+  });
+  const load = vm.runInContext(transpile(`${declarations.map((s) => s.getText(file)).join("\n")}\nload;`), context);
+  const old = load(false);
+  const same = load(false);
+  assert.equal(requests.length, 1);
+  const forced = load(true);
+  const fresh = { enabled: true, entries: [{ repo: "alice/board" }] };
+  requests[1](fresh);
+  await forced;
+  requests[0]({ enabled: true, entries: [] });
+  await Promise.all([old, same]);
+  assert.deepEqual(updates, [fresh]);
+  loading.length = 0;
+  const returning = load(false);
+  assert.deepEqual(loading, [], "已有清单时不显示阻塞加载态");
+  requests[2](structuredClone(fresh));
+  await returning;
+  assert.deepEqual(updates, [fresh]);
 });

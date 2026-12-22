@@ -10,6 +10,8 @@ import { CSS as DndCSS } from "@dnd-kit/utilities";
 import { invoke } from "@tauri-apps/api/core";
 import { createPortal } from "react-dom";
 import { appConfirm } from "./app-dialog";
+import { ProviderFilesField, showProviderFiles } from "./ProviderFilesField";
+import { canSharePoolProvider, copyProviderImportLink } from "./provider-import-link";
 import {
   abandonResetCardOperation,
   beginResetCardOperation,
@@ -21,7 +23,7 @@ import {
   usableResetCardCount,
 } from "./reset-card-operation";
 import { Check, ChevronRight, Copy, GripVertical, Pencil, Plus, RefreshCw, Search, X, Zap } from "lucide-react";
-import { getLanguage, t, tf } from "./i18n";
+import { intlLocale, t, tf } from "./i18n";
 import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layout";
 import { RelayBillingRefreshButton, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
 import { relayBillingGatewayCacheKey, type RelayBillingProbe } from "./relay-billing";
@@ -68,9 +70,11 @@ import {
   type SubscriptionLoginMethod,
   type SubscriptionLoginStart,
   type SubscriptionView,
+  allGroups,
 } from "./gateway-model";
 import { AgentIcon, Avatar, KeyCount, MemberStatusLabel, QuotaWindows, Switch, type Notify, type Run } from "./gateway-ui";
 import { AccountQuotaDetails } from "./ProviderQuotaPanel";
+import { modelClientSearch } from "./provider-form-model";
 import { ProviderFormDialog, type ProviderFormState } from "./ProviderFormDialog";
 import { ProviderExtrasDialog, ProviderLimitsDialog, ProviderNewApiAccessDialog, keyLimitSummary, priceSummary } from "./ProviderExtrasDialog";
 import { ProviderWindowsDialog, windowSummary, withUnlistedWindows, type WindowSyncPick } from "./ProviderWindowsDialog";
@@ -113,16 +117,20 @@ export function poolProviderDeleteImpact(payload: GatewayPayload | null | undefi
       || refsModel(binding.titleModel, exclude)
       || refsModel(binding.compactionModel, exclude)
       || refsModel(binding.autoReviewModel, exclude)
+      || refsModel(binding.memoryExtractModel, exclude)
+      || refsModel(binding.memoryConsolidationModel, exclude)
       || refsModel(binding.claudeRoles?.opus, exclude)
       || refsModel(binding.claudeRoles?.sonnet, exclude)
       || refsModel(binding.claudeRoles?.haiku, exclude)
       || refsModel(binding.claudeRoles?.subagent, exclude)
+      || refsModel(binding.claudeAutoModeModel, exclude)
     ));
     const imageHit = imageModel.trim().toLowerCase().startsWith(prefix);
     if (directHit || bindingHit || imageHit) affectedAgents.push(agent.name);
   }
   const affectedGroups: string[] = [];
-  for (const group of payload.groups ?? []) {
+  // 删供应商会从所有 Agent 的路由组里移除它的成员（#2972）。
+  for (const group of allGroups(payload)) {
     const memberHit = group.members.some((member) => {
       const text = member.model.trim();
       if (!text) return false;
@@ -191,7 +199,7 @@ const MODEL_CHIP_COLLAPSE = 8;
 /** 重置卡的时间只到分钟；缺失时间由调用方分别标注。 */
 function creditTime(value: number | null | undefined, missing: string): string {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return missing;
-  return new Date(value).toLocaleString(getLanguage() === "en" ? "en-US" : "zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  return new Date(value).toLocaleString(intlLocale(), { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 /**
@@ -200,7 +208,7 @@ function creditTime(value: number | null | undefined, missing: string): string {
  *
  * 未确认的标识由页面存储及后端账号记录共同保留，切页或重启后仍复用同一次操作。
  */
-function ResetCreditsRow({ entry, busy, run }: { entry: GatewayPoolEntry; busy: string | null; run: Run }) {
+export function ResetCreditsRow({ entry, busy, run }: { entry: GatewayPoolEntry; busy: string | null; run: Run }) {
   const cards = entry.resetCredits ?? null;
   const usable = usableResetCardCount(entry);
   const soonest = soonestResetCardExpiry(entry);
@@ -380,6 +388,7 @@ export function ProvidersView({
       entry={entry}
       expanded={expanded === entry.id}
       key={entry.id}
+      notify={notify}
       onEdit={(focus) => setForm({ mode: "edit", entry, focus })}
       loggingIn={Boolean(entry.account) && loginPending === entry.account}
       onRelogin={() => void login(entry.account as AccountKind)}
@@ -768,6 +777,8 @@ export function ProviderAdder({
   const [catalogOpen, setCatalogOpen] = useState(startWith === "catalog");
   const [importOnly, setImportOnly] = useState(startWith === "import");
   const [form, setForm] = useState<FormState | null>(null);
+  const [pasteAuthOpen, setPasteAuthOpen] = useState(false);
+  const [pasteAuthText, setPasteAuthText] = useState("");
   const [loggingIn, setLoggingIn] = useState(false);
   const { login, dialog } = useAccountLogin(payload, run, notify);
   const agentPicks = effectiveScope ? null : <AgentPicks onChange={setPicked} payload={payload} picked={picked} />;
@@ -794,12 +805,13 @@ export function ProviderAdder({
           directOnly={directOnly}
           notify={notify}
           onClose={onClose}
-          onCustom={() => { setCatalogOpen(false); setForm({ mode: "custom" }); }}
+          onCustom={(client) => { setCatalogOpen(false); setForm({ mode: "custom", client }); }}
           onLogin={(kind) => {
             setCatalogOpen(false);
             setLoggingIn(true);
             void login(kind, skipAgents).finally(onClose);
           }}
+          onPasteAuthJson={() => { setCatalogOpen(false); setPasteAuthOpen(true); }}
           onPreset={(preset) => { setCatalogOpen(false); setForm({ mode: "preset", preset }); }}
           owner={owner}
           payload={payload}
@@ -825,6 +837,21 @@ export function ProviderAdder({
         />
       ) : null}
       {loggingIn ? dialog : null}
+      {pasteAuthOpen ? (
+        <PasteAuthJsonDialog
+          busy={busy}
+          value={pasteAuthText}
+          onChange={setPasteAuthText}
+          onClose={() => { setPasteAuthOpen(false); onClose(); }}
+          onSubmit={async () => {
+            if (await run("add:paste-auth", "import_gateway_chatgpt_auth_json", { authJson: pasteAuthText, skipAgents }, t("导入 auth.json"))) {
+              setPasteAuthText("");
+              setPasteAuthOpen(false);
+              onClose();
+            }
+          }}
+        />
+      ) : null}
       {form ? (
         <ProviderFormDialog
           agentPicks={agentPicks}
@@ -849,6 +876,7 @@ function PoolRow({
   payload,
   busy,
   run,
+  notify,
   expanded,
   dragging,
   onToggleExpand,
@@ -860,6 +888,7 @@ function PoolRow({
   payload: GatewayPayload | null;
   busy: string | null;
   run: Run;
+  notify: Notify;
   expanded: boolean;
   dragging: boolean;
   onToggleExpand: () => void;
@@ -970,8 +999,7 @@ function PoolRow({
         <Avatar baseUrl={entry.baseUrl} name={entry.name} size="lg" />
         <div className="gw-pool-main">
           <strong>{maskAccountName(entry.name)}</strong>
-          <small>{sub}</small>
-          <ProviderRowReadings entry={entry} />
+          <small>{sub}<ProviderRowReadings entry={entry} /></small>
         </div>
         <span className="gw-pool-status">
           {newModels && !linked ? (
@@ -1245,6 +1273,17 @@ function PoolRow({
                   <Zap className="h-3.5 w-3.5" />
                   {t("测试")}
                 </button>
+                {canSharePoolProvider(entry) ? (
+                  <button
+                    className="gw-text-button"
+                    disabled={busy !== null}
+                    onClick={() => void copyProviderImportLink(entry, notify)}
+                    title={t("复制 codexplusplus:// 一键导入链接（API Key 已替换为占位符，不含真实密钥）")}
+                    type="button"
+                  >
+                    {t("复制导入链接")}
+                  </button>
+                ) : null}
                 {entry.account ? (
                   <button className="gw-text-button" disabled={busy !== null || loggingIn} onClick={onRelogin} type="button">
                     {loggingIn ? t("登录中…") : t("重新登录")}
@@ -1411,6 +1450,7 @@ function ProviderCatalog({
   onPreset,
   onCustom,
   onLogin,
+  onPasteAuthJson,
   agentPicks,
   skipAgents,
   owner,
@@ -1423,8 +1463,9 @@ function ProviderCatalog({
   notify: Notify;
   onClose: () => void;
   onPreset: (preset: GatewayPreset) => void;
-  onCustom: () => void;
+  onCustom: (client?: ReturnType<typeof modelClientSearch>) => void;
   onLogin: (kind: AccountKind) => void;
+  onPasteAuthJson?: () => void;
   agentPicks: ReactNode;
   skipAgents: GatewayAgentId[];
   /** 同 ProviderAdder 的 `owner`。 */
@@ -1451,15 +1492,16 @@ function ProviderCatalog({
       onClick: () => onPreset(preset),
     }));
   const loggedIn = (kind: AccountKind) => Boolean(payload?.pool.some((entry) => entry.account === kind));
-  const subscriptions: CatalogItem[] = directOnly ? [] : (
+  // 直连模式下保留支持官方直连的 ChatGPT 订阅账号，只隐藏必须经本地服务代登录的订阅（#3475）。
+  const subscriptions: CatalogItem[] = (
     [
-      { kind: "chatgpt", name: "ChatGPT", sub: t("官方订阅") },
-      { kind: "chatgpt-api", name: "ChatGPT API", sub: t("官方账号") },
-      { kind: "copilot", name: "GitHub Copilot", sub: t("官方订阅") },
-      { kind: "grok", name: "SuperGrok", sub: t("官方订阅") },
-    ] as Array<{ kind: AccountKind; name: string; sub: string }>
+      { kind: "chatgpt", name: "ChatGPT", sub: t("官方订阅"), supportsDirect: true },
+      { kind: "chatgpt-api", name: "ChatGPT API", sub: t("官方账号"), supportsDirect: false },
+      { kind: "copilot", name: "GitHub Copilot", sub: t("官方订阅"), supportsDirect: false },
+      { kind: "grok", name: "SuperGrok", sub: t("官方订阅"), supportsDirect: false },
+    ] as Array<{ kind: AccountKind; name: string; sub: string; supportsDirect: boolean }>
   )
-    .filter((item) => hit(item.name, t("订阅")))
+    .filter((item) => (!directOnly || item.supportsDirect) && hit(item.name, t("订阅")))
     .map((item) => ({
       key: `login:${item.kind}`,
       name: item.name,
@@ -1467,6 +1509,15 @@ function ProviderCatalog({
       added: loggedIn(item.kind),
       onClick: () => onLogin(item.kind),
     }));
+  if (!directOnly && onPasteAuthJson && hit("ChatGPT auth.json", "auth.json", "token", t("粘贴导入"))) {
+    subscriptions.push({
+      key: "login:paste-auth-json",
+      name: "ChatGPT auth.json",
+      sub: t("粘贴 auth.json / Token"),
+      added: false,
+      onClick: onPasteAuthJson,
+    });
+  }
   // 私有接口订阅（Cursor、Kiro、Zed 等）单独一节标成实验：冒用官方客户端身份，随时可能失效，不再新增。
   const experimentalSubscriptions: CatalogItem[] = directOnly ? [] : (payload?.subscriptions ?? [])
     .map((item) => ({ kind: `sub:${item.id}` as AccountKind, name: item.name }))
@@ -1489,6 +1540,7 @@ function ProviderCatalog({
 
   // 有搜索词时跨全部分类匹配，不锁死在某个分页里。
   const activeCategory = needle || !allSections.some((section) => section.key === category) ? "all" : category;
+  const client = modelClientSearch(needle);
   const visibleSections = activeCategory === "all" ? allSections : allSections.filter((section) => section.key === activeCategory);
   const scopeLabel = scope === "codex" ? "Codex" : scope === "claude" ? "Claude Code" : scope === "claude-desktop" ? "Claude Desktop" : null;
 
@@ -1514,7 +1566,7 @@ function ProviderCatalog({
             <Search className="h-4 w-4" />
             <input autoFocus data-autofocus onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("查找供应商…")} value={query} />
           </label>
-          <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={onCustom} type="button">
+          <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={() => onCustom(client)} type="button">
             <Plus className="h-3.5 w-3.5" />
             <span>{t("自定义配置")}</span>
           </button>
@@ -1568,10 +1620,13 @@ function ProviderCatalog({
           ))}
           {visibleSections.length === 0 ? (
             <div className="gw-empty">
-              <p>{t("没有匹配的供应商")}</p>
-              <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={onCustom} type="button">
+              {client ? <>
+                <p>{tf("网关不能转发 {0} 的内置积分。可在「Agent 协作」中启用官方 CLI，直接委派任务。", [client])}</p>
+                <p>{t("若你有允许外部调用的独立 API，可用同一供应商接入多个 Agent。费用按 API 服务商的规则结算。")}</p>
+              </> : <p>{t("没有匹配的供应商")}</p>}
+              <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={() => onCustom(client)} type="button">
                 <Plus className="h-3.5 w-3.5" />
-                <span>{t("自定义配置")}</span>
+                <span>{client ? t("接入独立 API") : t("自定义配置")}</span>
               </button>
             </div>
           ) : null}
@@ -1787,6 +1842,57 @@ function DeviceCodeDialog({ code, notify, onCancel }: { code: DeviceCode; notify
 }
 
 /** 私有接口订阅登录前的弹窗：选登录方式，粘贴凭据时填内容；附带订阅的说明与风险提示。 */
+function PasteAuthJsonDialog({
+  busy,
+  value,
+  onChange,
+  onClose,
+  onSubmit,
+}: {
+  busy: string | null;
+  value: string;
+  onChange: (value: string) => void;
+  onClose: () => void;
+  onSubmit: () => void;
+}) {
+  const titleId = useId();
+  const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
+  return createPortal(
+    <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
+      <div {...dialogProps} className="gw-modal" style={{ maxWidth: 520 }}>
+        <header className="pf-head">
+          <div>
+            <strong id={titleId}>{t("粘贴 auth.json 导入 ChatGPT 账号")}</strong>
+            <small>{t("支持完整 auth.json 或含 access_token / refresh_token 的 JSON")}</small>
+          </div>
+          <button aria-label={t("关闭")} className="pf-icon" onClick={onClose} type="button"><X /></button>
+        </header>
+        <div className="pf-body" style={{ display: "grid", gap: 10 }}>
+          <p className="pf-note">
+            {t("提示：不要与另一处同时使用同一份 refresh_token 刷新，否则其中一边可能失效。")}
+          </p>
+          <textarea
+            rows={8}
+            className="pf-mono"
+            style={{ width: "100%", padding: 10, borderRadius: 8, border: "1px solid var(--border, #d4d4d8)", background: "var(--surface, transparent)", fontSize: 12 }}
+            placeholder={'{\n  "auth_mode": "chatgpt",\n  "tokens": {\n    "access_token": "...",\n    "refresh_token": "...",\n    "id_token": "..."\n  }\n}'}
+            spellCheck={false}
+            value={value}
+            onChange={(event) => onChange(event.currentTarget.value)}
+          />
+        </div>
+        <footer className="pf-foot">
+          <button className="gw-soft-button" onClick={onClose} type="button">{t("取消")}</button>
+          <button className="gw-primary-button" disabled={busy !== null || !value.trim()} onClick={onSubmit} type="button">
+            {busy === "add:paste-auth" ? t("导入中…") : t("导入账号")}
+          </button>
+        </footer>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 function SubscriptionLoginDialog({
   item,
   onCancel,

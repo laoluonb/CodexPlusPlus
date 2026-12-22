@@ -88,6 +88,33 @@ function harness(dir: string, files: string[], exportNames: string[], callImpl: 
   return { ...env, calls, slots, services, listeners, scans, scope, dispose };
 }
 
+test("切换会话时用量栏先挂在输入框根节点，插槽就绪后复用同一节点", () => {
+  const h = harness("usage-statusline", ["statusline.js", "main.js"], ["codexPlusUsageState", "codexPlusUsageEnsureNode"], async () => ({}));
+  const parents: unknown[] = [];
+  const node = { isConnected: true, parentElement: {} as unknown, remove() {}, dataset: {} };
+  h.scope.codexPlusUsageState.node = node;
+  const slot = { isConnected: true, appendChild() { parents.push(slot); node.parentElement = slot; } };
+  const root = {
+    contains: (item: unknown) => item === slot,
+    appendChild() { parents.push(root); node.parentElement = root; },
+  };
+  const card = { parentElement: {}, closest: () => root };
+  const mount = h.scope.codexPlusUsageEnsureNode;
+  assert.equal(mount(card), node);
+  mount(card);
+  h.slots[0].render({ container: slot });
+  assert.equal(mount(card), node);
+  assert.deepEqual([...parents], [root, slot]);
+  const legacy = { parentElement: {}, closest: () => null, insertAdjacentElement: (where: string, child: unknown) => {
+    assert.equal(where, "afterend");
+    assert.equal(child, node);
+    parents.push(legacy);
+  } };
+  mount(legacy);
+  assert.equal(parents.at(-1), legacy);
+  h.dispose();
+});
+
 test("用量状态栏：经 composer.below 插槽挂载、提供 codexpp.usage，取数只走清单里的只读路由", async () => {
   const live = { status: "ok", events: [] };
   const h = harness("usage-statusline", ["statusline.js", "main.js"], ["codexPlusUsageState", "codexPlusUsageHost"], async () => live);
@@ -243,4 +270,58 @@ test("请求状态条：同一会话两次请求之间保留占位，输入框�
   assert.equal(at(61_000, [{ threadId: "t1", phase: "generating" }]), "显示");
   threadId = "t2";
   assert.equal(at(61_500, [{ threadId: "t1", phase: "generating" }]), "收起");
+});
+
+test("请求状态条固定单行高度且流式更新原地改文案，不再每秒拆建 DOM（#3611）", () => {
+  const source = packageSource("proxy-request-status", ["status.js"]);
+  assert.match(source, /flex-wrap:nowrap;.*height:17px;.*overflow:hidden/);
+  let replaceCount = 0;
+  let appendCount = 0;
+  const makeNode = () => {
+    const node: any = {
+      dataset: {}, isConnected: false, nextElementSibling: null, parentElement: null,
+      textContent: "", hidden: false, title: "",
+      setAttribute: () => undefined,
+      replaceChildren: () => { replaceCount += 1; },
+      append: () => { appendCount += 1; },
+      appendChild: () => undefined,
+      remove: () => { node.isConnected = false; },
+    };
+    return node;
+  };
+  const composerRoot: any = {
+    parentElement: {},
+    getAttribute: (name: string) => (name === "data-composer-placement" ? "thread" : null),
+    querySelector: () => ({ getAttribute: () => "t1" }),
+    insertAdjacentElement: (_where: string, node: any) => { node.isConnected = true; node.nextElementSibling = composerRoot; },
+  };
+  const card = {
+    isConnected: true,
+    getBoundingClientRect: () => ({ width: 600, height: 80 }),
+    closest: (selector: string) => (selector === "[data-codex-composer-root]" ? composerRoot : null),
+    querySelector: () => ({}),
+  };
+  const document = {
+    hidden: false,
+    documentElement: { lang: "zh-CN" },
+    head: { appendChild: () => undefined },
+    getElementById: () => null,
+    createElement: makeNode,
+    querySelectorAll: (selector: string) => (selector.includes("data-composer-surface-variant") ? [card] : []),
+    querySelector: () => null,
+  };
+  const window = { setInterval: () => 1, clearInterval: () => undefined, setTimeout: () => 1, clearTimeout: () => undefined };
+  const api = new Function("document", "window", `${source}\nreturn { state: codexPlusProxyStatusState, render: codexPlusProxyStatusRender };`)(document, window) as {
+    state: { running: boolean; requests: unknown[]; nowMs: number; node: any };
+    render(): void;
+  };
+  api.state.running = true;
+  for (let sec = 1; sec <= 5; sec += 1) {
+    api.state.nowMs = 1_000 + sec * 1_000;
+    api.state.requests = [{ threadId: "t1", phase: "generating", model: "gpt-6.2", startedAtMs: 1_000, estimatedOutputTokens: sec * 100 }];
+    api.render();
+  }
+  assert.equal(replaceCount, 1, "首次渲染建一次子节点，后续流式跳秒不应再 replaceChildren");
+  assert.equal(appendCount, 1);
+  assert.match(api.state.node._codexPlusParts.metaNode.textContent, /~500 tok/);
 });

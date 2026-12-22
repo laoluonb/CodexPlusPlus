@@ -202,6 +202,40 @@ pub(crate) fn last_refresh_stamp(issued_at_secs: Option<u64>) -> String {
     }
 }
 
+/// 旧版本保存的聚合登录可能缺少标记。保留已知类型以外的登录模式，不替用户转换。
+pub(crate) fn chatgpt_auth_metadata_needs_repair(auth: &Value) -> bool {
+    let Some(object) = auth.as_object() else { return false };
+    if official_login_from_auth_value(auth).is_none() {
+        return false;
+    }
+    match object.get("auth_mode") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(mode)) if matches!(mode.as_str(), "" | "apikey" | "api_key") => true,
+        Some(Value::String(mode)) if mode == "chatgpt" => !has_last_refresh(object),
+        _ => false,
+    }
+}
+
+/// 当 `auth.json` 已写入真实 ChatGPT OAuth `tokens` 时，确保 `auth_mode` 为 `"chatgpt"`
+/// 且存在非空 `last_refresh`：聚合/代理模式下文件里同时带有 `OPENAI_API_KEY`，缺失或残留
+/// `auth_mode = "apikey"` 会被 Codex app-server 判为 API Key 登录态，导致原生远程控制
+///（`remoteControl/enable`）等需要 ChatGPT OAuth 的能力报错（#3852）；缺少 `last_refresh`
+/// 亦会让 Codex 26.1029+ 判为未登录（#2890）。
+pub(crate) fn ensure_chatgpt_auth_metadata(object: &mut serde_json::Map<String, Value>) {
+    object.insert("auth_mode".to_string(), json!("chatgpt"));
+    if !has_last_refresh(object) {
+        let issued_at = object
+            .get("tokens")
+            .and_then(|tokens| tokens.get("access_token"))
+            .and_then(Value::as_str)
+            .and_then(jwt_iat_secs);
+        object.insert(
+            "last_refresh".to_string(),
+            json!(last_refresh_stamp(issued_at)),
+        );
+    }
+}
+
 fn jwt_exp_ms(token: &str) -> Option<i64> {
     jwt_claims(token)?
         .get("exp")?
@@ -421,10 +455,6 @@ pub fn auth_contents_with_member_login(
         tokens.insert("account_id".to_string(), json!(login.account_id));
     }
     object.insert("tokens".to_string(), Value::Object(tokens));
-    // Codex 靠 `auth_mode: chatgpt` 判定"这是登录态"，不写它账号仍显示未登录。
-    object
-        .entry("auth_mode".to_string())
-        .or_insert_with(|| json!("chatgpt"));
     // 刷新时间戳也带上：成员快照里的 `last_refresh` 是它最后刷新的时间。已存在（live 里的）不覆盖。
     if !has_last_refresh(&object)
         && let Some(last_refresh) = serde_json::from_str::<Value>(member_auth_contents)
@@ -434,19 +464,8 @@ pub fn auth_contents_with_member_login(
     {
         object.insert("last_refresh".to_string(), last_refresh);
     }
-    // 成员快照也没有时（网关自己登录的账号旧版不写这个字段）补一个：Codex 26.1029 起缺
-    // `last_refresh` 时 getAuthStatus 报 `Token data is not available`，启动即弹登录页（#2890）。
-    if !has_last_refresh(&object) {
-        let issued_at = object
-            .get("tokens")
-            .and_then(|tokens| tokens.get("access_token"))
-            .and_then(Value::as_str)
-            .and_then(jwt_iat_secs);
-        object.insert(
-            "last_refresh".to_string(),
-            json!(last_refresh_stamp(issued_at)),
-        );
-    }
+    // Codex 靠 `auth_mode: chatgpt` 与 `last_refresh` 判定有效 ChatGPT 登录态（#2890、#3852）。
+    ensure_chatgpt_auth_metadata(&mut object);
     Some(format!(
         "{}\n",
         serde_json::to_string_pretty(&Value::Object(object)).ok()?
@@ -491,10 +510,14 @@ pub(crate) fn native_auth_selection_write_guard(
     Ok(NativeAuthWriteGuard { _publication: publication, _refresh: Some(refresh) })
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("官方凭据正在刷新，暂未切换原生登录，请稍后重试")]
+pub(crate) struct NativeAuthRefreshInProgress;
+
 fn try_native_auth_refresh_guard(
 ) -> anyhow::Result<tokio::sync::MutexGuard<'static, ()>> {
     refresh_lock().try_lock()
-        .map_err(|_| anyhow::anyhow!("官方凭据正在刷新，暂未切换原生登录，请稍后重试"))
+        .map_err(|_| NativeAuthRefreshInProgress.into())
 }
 
 fn refresh_failures() -> &'static Mutex<HashMap<String, u128>> {
@@ -869,11 +892,15 @@ fn native_read_only_credential(
         || live.as_deref().is_some_and(|live| {
             crate::native_auth::same_credential_generation(live, &profile.auth_contents)
         });
-    if !is_native_owned_login(profile) && !(quota_read && native_session) {
+    let native_owned = is_native_owned_login(profile);
+    if !native_owned && !(quota_read && native_session) {
         return None;
     }
     Some((|| {
-        let auth = if native_selected || (!native_explicit && (lent_to_codex || !gateway_owned(profile))) {
+        let auth = if native_selected
+            || (quota_read && native_owned)
+            || (!native_explicit && (lent_to_codex || !gateway_owned(profile)))
+        {
             prefer_live_auth(&profile.auth_contents, live.as_deref())
         } else {
             profile.auth_contents.clone()
@@ -1152,6 +1179,46 @@ mod tests {
         drop(legacy);
         assert!(finished_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
         worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn quota_for_native_subscription_reads_fresh_live_token_only_for_same_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings_path = temp.path().join("settings.json");
+        let store = SettingsStore::new(settings_path.clone());
+        store.save(&crate::settings::BackendSettings::default()).unwrap();
+        let auth = |subject, exp| json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "account_id": "test-workspace",
+                "access_token": fake_jwt(json!({"sub": subject, "exp": exp})),
+                "refresh_token": "test-refresh"
+            }
+        });
+        let mut stored = auth("subscriber", 1);
+        stored[GATEWAY_OWNED_MARKER] = json!(true);
+        stored[NATIVE_OWNED_MARKER] = json!(true);
+        let profile = official_profile(&stored.to_string());
+        let auth_path = temp.path().join("auth.json");
+        let settings_before = std::fs::read(&settings_path).unwrap();
+
+        for subject in ["other-subscriber", "subscriber"] {
+            let live = auth(subject, now_ms() / 1000 + 3600);
+            std::fs::write(&auth_path, live.to_string()).unwrap();
+            let result = resolve_official_credential_mode(
+                &profile, false, &store, temp.path(), None, true,
+            ).await;
+            if subject == "subscriber" {
+                assert_eq!(
+                    result.unwrap().access_token,
+                    live["tokens"]["access_token"].as_str().unwrap(),
+                );
+            } else {
+                assert!(result.unwrap_err().to_string().contains("不会轮换"));
+            }
+            assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), live.to_string());
+            assert_eq!(std::fs::read(&settings_path).unwrap(), settings_before);
+        }
     }
 
     #[tokio::test]

@@ -15,6 +15,8 @@ export type EnhancementControl = "bool" | "select";
 export interface EnhancementSettingOption {
   value: string;
   label: string;
+  /** 选项标签的英文（注入 Codex 的设置页按它显示英文；管理器走 t(label) 词典）。 */
+  labelEn?: string;
 }
 
 /**
@@ -34,6 +36,8 @@ export interface EnhancementSettingGroup {
   id: string;
   title: string;
   description?: string;
+  /** 繁体中文说明：注入设置页繁中模式用，管理器不读（管理器走 i18n-zh-tw 词典）。 */
+  descriptionTw?: string;
   /** 历史字段：以前管理器按它分标签页。现在管理器只用它找独立模式组（managerTab = general 且 standalone）。 */
   managerTab?: "general" | "stepwise";
   /** 增强总开关关闭后仍生效的补丁组：管理器增强页里只显示这一组（应急用）。 */
@@ -60,6 +64,9 @@ export interface EnhancementSettingItem {
   description: string;
   /** 增强总开关开启时改用的说明（独立模式补丁用）。 */
   descriptionWhenEnhancementsOn?: string;
+  /** 繁体中文说明（description / descriptionWhenEnhancementsOn 的对应版本）：注入设置页繁中模式用。 */
+  descriptionTw?: string;
+  descriptionWhenEnhancementsOnTw?: string;
   options?: EnhancementSettingOption[];
   /** 仅这些平台显示；缺省表示全平台。 */
   platforms?: EnhancementPlatform[];
@@ -75,9 +82,22 @@ export interface EnhancementBuiltinEntry {
   title: string;
   description: string;
   group: string;
+  /** 繁体中文说明：注入设置页繁中模式用，管理器不读。 */
+  descriptionTw?: string;
   /** 启停读写的设置字段，嵌套用点号（如 agentPet.enabled）；缺省时启停记在用户脚本配置里。 */
   setting?: string;
   replaceable?: boolean;
+}
+
+export interface EnhancementDataSetting {
+  key: string;
+  group: string;
+  title: string;
+  description: string;
+  titleEn?: string;
+  descriptionEn?: string;
+  surface: "manager";
+  editor: "sessionSourceRules" | "sessionRetentionPolicies";
 }
 
 export interface EnhancementSettingsCatalog {
@@ -85,6 +105,7 @@ export interface EnhancementSettingsCatalog {
   groups: EnhancementSettingGroup[];
   items: EnhancementSettingItem[];
   builtins: EnhancementBuiltinEntry[];
+  dataSettings?: EnhancementDataSetting[];
 }
 
 export const enhancementCatalog = catalogJson as EnhancementSettingsCatalog;
@@ -99,6 +120,10 @@ export function enhancementItem(key: string, catalog = enhancementCatalog): Enha
   const item = catalog.items.find((candidate) => candidate.key === key);
   if (!item) throw new Error(`enhancement catalog is missing ${key}`);
   return item;
+}
+
+export function findEnhancementDataSetting(key: string): EnhancementDataSetting | undefined {
+  return enhancementCatalog.dataSettings?.find((setting) => setting.key === key);
 }
 
 export function enhancementGroup(id: string, catalog = enhancementCatalog): EnhancementSettingGroup {
@@ -174,6 +199,10 @@ export function enhancementCatalogStrings(catalog = enhancementCatalog): string[
   for (const builtin of catalog.builtins ?? []) {
     strings.add(builtin.title);
     strings.add(builtin.description);
+  }
+  for (const setting of catalog.dataSettings ?? []) {
+    strings.add(setting.title);
+    strings.add(setting.description);
   }
   return [...strings];
 }

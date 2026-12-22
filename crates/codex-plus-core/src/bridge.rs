@@ -46,7 +46,7 @@ impl RuntimeEvaluateException {
     }
 }
 // 25MiB 音频的 base64 与 JSON 封装约 33.4MiB；限制单 frame 和完整 message 的内存上限。
-const CDP_MAX_MESSAGE_BYTES: usize = 40 * 1024 * 1024;
+pub const CDP_MAX_MESSAGE_BYTES: usize = 40 * 1024 * 1024;
 /// 陈旧会话的 generation 轮询间隔。旧会话只会在"socket 再收到消息"时走到循环顶部的
 /// generation 检查；bridge 失效场景下旧 socket 不会再有任何消息，没有这个轮询，
 /// 被顶替的会话会带着 Runtime.enable 订阅和脚本注册无限期滞留。
@@ -1153,6 +1153,38 @@ fn paused_hit_fingerprint(message: &Value) -> Option<[u8; 32]> {
         .then(|| breakpoint_fingerprint(first))
 }
 
+fn is_cdp_connection_closed_error(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if let Some(ws) = cause.downcast_ref::<tokio_tungstenite::tungstenite::Error>() {
+            match ws {
+                tokio_tungstenite::tungstenite::Error::ConnectionClosed
+                | tokio_tungstenite::tungstenite::Error::AlreadyClosed => return true,
+                tokio_tungstenite::tungstenite::Error::Protocol(
+                    tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                ) => return true,
+                tokio_tungstenite::tungstenite::Error::Io(io)
+                    if matches!(
+                        io.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        let text = cause.to_string();
+        if text.contains("Connection reset without closing handshake")
+            || text.contains("Trying to work with closed connection")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 async fn capture_app_server_client_at_location<S>(
     session: &mut CdpSession<S>,
     generation: &BridgeGeneration,
@@ -1169,6 +1201,7 @@ where
     <S as futures_util::Sink<Message>>::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut state = CaptureDebuggerState::default();
+    let mut peer_closed = false;
     let result: anyhow::Result<bool> = async {
         if !enable_app_server_client_capture_debugger(
             session, generation, APP_SERVER_CLIENT_CAPTURE_ENABLE_TIMEOUT,
@@ -1195,7 +1228,18 @@ where
                 _ = wait_for_stale_bridge_generation(generation) => break,
             };
             let Ok(message) = message else { break; };
-            let Some(message) = message? else { break; };
+            let message = match message {
+                Ok(Some(message)) => message,
+                Ok(None) => {
+                    peer_closed = true;
+                    break;
+                }
+                Err(error) if is_cdp_connection_closed_error(&error) => {
+                    peer_closed = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
             if !capture_owns_pause(&message, state.breakpoint_id.as_deref())
                 || !session.current_pause_is_owned(state.breakpoint_id.as_deref()) { continue; }
             let evaluation: anyhow::Result<()> = async {
@@ -1228,6 +1272,11 @@ where
         }
         Ok(captured_once)
     }.await;
+    // 页面/应用关闭导致 CDP WebSocket 已断开时，对端会话已自动释放，不再往关闭的连接发
+    // `Debugger.removeBreakpoint`/`Debugger.disable`，避免误报 `capture_failed`（#3619）。
+    if peer_closed {
+        return result;
+    }
     let cleanup = tokio::time::timeout(
         cleanup_timeout,
         cleanup_capture_debugger(
@@ -1350,13 +1399,14 @@ pub async fn install_bridge(
             )
             .await?;
         collect_script_identifier(&response, &mut registered_script_ids);
-        session
+        let response = session
             .send_command(
                 5,
                 "Runtime.evaluate",
                 runtime_evaluate_params(&bridge_script),
             )
             .await?;
+        check_install_evaluation(response, 5)?;
 
         for script in new_document_scripts {
             let message_id = next_message_id();
@@ -1369,13 +1419,14 @@ pub async fn install_bridge(
                 .await?;
             collect_script_identifier(&response, &mut registered_script_ids);
             let message_id = next_message_id();
-            session
+            let response = session
                 .send_command(
                     message_id,
                     "Runtime.evaluate",
                     runtime_evaluate_params(script),
                 )
                 .await?;
+            check_install_evaluation(response, message_id)?;
         }
         Ok(())
     }
@@ -1404,17 +1455,12 @@ pub async fn install_bridge(
         json!({ "generation": generation.id }),
     );
 
-    if let Err(error) = native_fast::install(websocket_url, generation.clone()).await {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "bridge.native_fast_interceptor_failed",
-            json!({ "message": error.to_string() }),
-        );
-    }
-    spawn_app_server_client_capture(websocket_url, generation.clone());
-
+    // 拓展的启动请求可以先响应，模块探测在独立的 CDP 连接上进行。
+    let binding_generation = generation.clone();
     let mut pending_calls = FuturesUnordered::new();
     session.enqueue_binding_calls(&mut pending_calls);
     tokio::spawn(async move {
+        let generation = binding_generation;
         loop {
             if !bridge_generation_is_current(&generation) {
                 let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1452,6 +1498,25 @@ pub async fn install_bridge(
         release_bridge_generation(&generation);
     });
 
+    if let Err(error) = native_fast::install(websocket_url, generation.clone()).await {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "bridge.native_fast_interceptor_failed",
+            json!({ "message": error.to_string() }),
+        );
+    }
+    if bridge_generation_is_current(&generation) {
+        spawn_app_server_client_capture(websocket_url, generation);
+    }
+
+    Ok(())
+}
+
+// CDP 协议成功时脚本仍可能抛异常。发布新桥接前检查，错误日志不带页面内容或堆栈。
+fn check_install_evaluation(response: Value, message_id: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        ensure_runtime_evaluate_succeeded(response).is_ok(),
+        "Runtime.evaluate id {message_id} raised an exception during bridge installation"
+    );
     Ok(())
 }
 
@@ -3038,5 +3103,53 @@ mod websocket_size_tests {
         assert!(publish_bridge_generation(&next));
         assert!(try_claim_capture_generation(next.id));
         release_bridge_generation(&next);
+    }
+
+    #[tokio::test]
+    async fn capture_session_exits_cleanly_when_peer_resets_websocket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let target = format!("ws://{address}/devtools/page/capture-peer-reset");
+        let generation = next_bridge_generation(&target);
+        assert!(publish_bridge_generation(&generation));
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                let reply = match method {
+                    "Debugger.enable" => json!({ "id": id, "result": { "debuggerId": "dbg-1" } }),
+                    "Debugger.setBreakpointByUrl" => {
+                        json!({ "id": id, "result": { "breakpointId": "bp-1" } })
+                    }
+                    other => panic!("对端断开后不应继续发送清理命令: {other}"),
+                };
+                socket
+                    .send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+                if method == "Debugger.setBreakpointByUrl" {
+                    // 模拟页面/应用直接退出，未经 closing handshake 断开 TCP 连接。
+                    drop(socket);
+                    break;
+                }
+            }
+        });
+        let socket = connect_cdp_websocket(&target).await.unwrap();
+        let mut session = CdpSession::new(socket);
+        let result = capture_app_server_client_at_location(
+            &mut session,
+            &generation,
+            ("app-bundle".to_string(), 1, 24),
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+        )
+        .await;
+        server.await.unwrap();
+        release_bridge_generation(&generation);
+        assert_eq!(result.unwrap(), false);
     }
 }

@@ -64,8 +64,9 @@ import {
   type GatewayProxyMode,
 } from "./ProviderExtrasDialog";
 import { ProviderTestDialog } from "./ProviderTestDialog";
+import { ModelReasoningVerify } from "./ModelReasoningVerify";
 import { ModelPicker, type PickerState } from "./ProviderFormDialog";
-import { pickerRows } from "./provider-sync-model";
+import { pendingPickerModels, pickerRows } from "./provider-sync-model";
 import { DEFAULT_AUTO_COMPACT_PERCENT, autoCompactOptions, normalizeAutoCompactPercent } from "./auto-compact";
 import {
   builtinEntryToImportDocument,
@@ -81,7 +82,11 @@ import {
   normalizeTokenCountInput,
   modelMetadataKey,
   modelFastSupportMode,
+  synchronizeModelMetadataImageSupport,
   modelMultiAgentMode,
+  modelToolMode,
+  synchronizeModelMetadataToolMode,
+  type ModelToolMode,
   synchronizeModelMetadataLiteSupport,
   synchronizeModelMetadataFastSupport,
   synchronizeModelMetadataMultiAgentVersion,
@@ -130,7 +135,7 @@ import { aggregateMemberCandidates, isOfficialLoginMemberProfile } from "./aggre
 import { relayAuthForLiveDraft } from "./relay-live-files";
 import { Avatar } from "./gateway-ui";
 import { RelayHeaderRows } from "./RelayHeaderRows";
-import { apiKeyPreview, createRelayApiKey, normalizeRelayApiKeys, type RelayApiKey } from "./provider-api-keys";
+import { apiKeyPreview, createRelayApiKey, normalizeRelayApiKeys, relayProfileForCatalog, type RelayApiKey } from "./provider-api-keys";
 import { relayHeadersValidationMessage, serializeRelayHeaders } from "./relay-headers";
 import { CompatToggles } from "./CompatToggles";
 import { CxLoading } from "./cx-layout";
@@ -643,8 +648,21 @@ export function RelayProfileDetail({
   const limitsError = hasGatewayExtras && (Number.isNaN(limitRpmValue) || Number.isNaN(limitConcurrencyValue))
     ? t("上限要填正整数，留空表示不限")
     : "";
-  const blockingIssue = validationError || modelRowsError || headersError || proxyError || gatewayProxyError || limitsError;
-  const currentDraft = useMemo(() => relayDraftWithModelRows(draft, modelWindowRows), [draft, modelWindowRows]);
+  const [pendingModelEdit, setPendingModelEdit] = useState(false);
+  const [pendingUpstreamModels, setPendingUpstreamModels] = useState<string[] | null>(null);
+  const effectiveModelWindowRows = useMemo(() => {
+    if (!pendingUpstreamModels) return modelWindowRows;
+    const keep = new Set(pendingUpstreamModels);
+    const kept = modelWindowRows.filter((row) => !row.model.trim() || keep.has(row.model.trim()));
+    const existing = new Set(kept.map((row) => row.model.trim()));
+    const addedRows = pendingUpstreamModels
+      .filter((model) => !existing.has(model))
+      .map((model) => ({ model, window: "", autoCompact: "", imageHandling: "" as const }));
+    return mergeModelWindowRows(kept, addedRows);
+  }, [modelWindowRows, pendingUpstreamModels]);
+  const blockingIssue = (pendingModelEdit && t("模型配置尚未保存，请先保存或取消该模型的修改。"))
+    || validationError || modelRowsError || headersError || proxyError || gatewayProxyError || limitsError;
+  const currentDraft = useMemo(() => relayDraftWithModelRows(draft, effectiveModelWindowRows), [draft, effectiveModelWindowRows]);
   const draftWithModelRows = () => currentDraft;
   // 「有未保存修改」：整份草稿（名称、地址、Key、协议、请求头、文件、网关价格 / 限速 / 代理……）和打开时的基线比，
   // 不只比模型行；基线在载入 / 外部更新草稿时重设。
@@ -652,7 +670,7 @@ export function RelayProfileDetail({
   const currentDraftJson = useMemo(() => JSON.stringify(currentDraft), [currentDraft]);
   if (baselineDraftRef.current === null) baselineDraftRef.current = currentDraftJson;
   const profileDraftChanged = currentDraftJson !== baselineDraftRef.current || proxyChanged || promptPrefixChanged;
-  const hasUnsavedChanges = profileDraftChanged || gatewayPriceChanged || gatewayProxyChanged || limitsChanged;
+  const hasUnsavedChanges = pendingModelEdit || profileDraftChanged || gatewayPriceChanged || gatewayProxyChanged || limitsChanged;
   const hasUnsavedModelChanges = useMemo(() => JSON.stringify({
     modelList: currentDraft.modelList,
     modelWindows: currentDraft.modelWindows,
@@ -881,7 +899,13 @@ export function RelayProfileDetail({
                       data-active={active}
                       data-issue={tab.issue ? "true" : undefined}
                       key={tab.id}
-                      onClick={() => setActiveTab(tab.id)}
+                      onClick={() => {
+                        if (pendingModelEdit && !active) {
+                          void actions.showMessage(t("保存供应商"), t("模型配置尚未保存，请先保存或取消该模型的修改。"), "failed");
+                          return;
+                        }
+                        setActiveTab(tab.id);
+                      }}
                       role="tab"
                       type="button"
                     >
@@ -945,6 +969,10 @@ export function RelayProfileDetail({
                   actions={actions}
                   modelWindowRows={modelWindowRows}
                   setModelWindowRows={setModelWindowRows}
+                  onPendingModelEditChange={setPendingModelEdit}
+                  onPendingUpstreamModelsChange={setPendingUpstreamModels}
+                  gatewayProviderId={poolEntry?.id}
+                  gatewayProviderBaseUrl={poolEntry?.baseUrl}
                 />
               )}
             </div>
@@ -1137,6 +1165,10 @@ function RelayProfileEditor({
   actions,
   modelWindowRows,
   setModelWindowRows,
+  onPendingModelEditChange,
+  onPendingUpstreamModelsChange,
+  gatewayProviderId,
+  gatewayProviderBaseUrl,
 }: {
   activeTab: "basic" | "models" | "requests" | "advanced";
   /** 聚合模式下本地服务转发给这家供应商的代理。 */
@@ -1158,8 +1190,16 @@ function RelayProfileEditor({
   actions: Actions;
   modelWindowRows: SortableModelWindowRow[];
   setModelWindowRows: (value: SortableModelWindowRow[]) => void;
+  onPendingModelEditChange?: (pending: boolean) => void;
+  onPendingUpstreamModelsChange?: (models: string[] | null) => void;
+  /** 这家供应商在共享池里的标识：模型「验证档位」用它读已保存的配置；未保存时为空。 */
+  gatewayProviderId?: string;
+  /** 共享池里的地址：纯直连（官方登录）没有可探测的共享地址，不露验证入口。 */
+  gatewayProviderBaseUrl?: string;
 }) {
   const [vlmTestOpen, setVlmTestOpen] = useState(false);
+  // 同一时间只展开一个模型的「验证档位」面板（同时跑两个验证会互相中止）。
+  const [verifyModel, setVerifyModel] = useState<string | null>(null);
   const [modelSearch, setModelSearch] = useState("");
   // 「高级兼容选项」分组：null = 用户没手动开合过，按是否有开启项决定。
   const [compatOpen, setCompatOpen] = useState<boolean | null>(null);
@@ -1173,7 +1213,8 @@ function RelayProfileEditor({
     profile.stripImageGenerationTool === true,
     profile.stripResponsesImageDetail === true,
     profile.stripResponsesOutputEncryptedContent === true,
-    profile.imageCompress === true,
+    Boolean(profile.imageCompress),
+    profile.zstdRequestCompression === true,
     profile.disableToolSearch === true,
     profile.pureApiImageGeneration === true,
   ].filter(Boolean).length;
@@ -1229,6 +1270,16 @@ function RelayProfileEditor({
   const activeImportSlug = activeImportDraft
     ? modelWindowRows[activeImportDraft.index]?.model.trim() ?? activeImportDraft.originalSlug
     : "";
+  const pendingModelEdit = Boolean(activeImportDraft && activeImportDraft.document !== activeImportDraft.originalDocument);
+  useEffect(() => {
+    onPendingModelEditChange?.(pendingModelEdit);
+    return () => onPendingModelEditChange?.(false);
+  }, [pendingModelEdit, onPendingModelEditChange]);
+  const blockPendingModelEdit = () => {
+    if (!pendingModelEdit) return false;
+    void actions.showMessage(t("保存供应商"), t("模型配置尚未保存，请先保存或取消该模型的修改。"), "failed");
+    return true;
+  };
   const metadataImportTarget = activeImportDraft;
   const metadataImportDocument = activeImportDraft?.document ?? "";
   const metadataImportPreview = activeImportDraft?.preview ?? null;
@@ -1288,13 +1339,15 @@ function RelayProfileEditor({
   // 当前内置匹配条目的「全字段」基线：用来判断面板里的内容是否只是内置的复刻。
   // 与预填走同一管道（同行名、同 slug 文本），并保留窗口/压缩字段——窗口/
   // 压缩偏离内置值同样是用户编辑，保存应落自定义；写 map 仍走白名单过滤。
-  const builtinMetadata = useMemo(() => {
-    if (!builtinMatch?.matched || !builtinMatch.entry) return null;
-    const rowName = activeImportSlug || builtinMatchSlug || builtinMatch.entry.slug;
-    const canonical = modelSlugFromRowName(rowName);
-    const parsed = parseModelMetadataDocument(builtinEntryToImportDocument(builtinMatch.entry, canonical), canonical);
-    return parsed.ok ? parsed.value.documentEntry : null;
+  const builtinDocument = useMemo(() => {
+    if (!builtinMatch?.matched || !builtinMatch.entry || activeImportSlug !== builtinMatchSlug) return undefined;
+    return builtinEntryToImportDocument(builtinMatch.entry, modelSlugFromRowName(activeImportSlug));
   }, [builtinMatch, activeImportSlug, builtinMatchSlug]);
+  const builtinMetadata = useMemo(() => {
+    if (!builtinDocument) return null;
+    const parsed = parseModelMetadataDocument(builtinDocument, modelSlugFromRowName(activeImportSlug));
+    return parsed.ok ? parsed.value.documentEntry : null;
+  }, [builtinDocument, activeImportSlug]);
   // VLM/Strip 对 Chat Completions 与 Responses 协议均可用(注入块类型已按协议适配)。
   const vlmUnsupportedProtocol = false;
   if (isAggregateRelayProfile(profile)) {
@@ -1401,7 +1454,7 @@ function RelayProfileEditor({
     const overIndex = modelWindowRows.findIndex((row) => row.sortId === over.id);
     if (activeIndex < 0 || overIndex < 0) return;
     const nextRows = reorderModelWindowRows(modelWindowRows, activeIndex, overIndex);
-    if (nextRows === modelWindowRows) return;
+    if (nextRows === modelWindowRows || blockPendingModelEdit()) return;
     // 导入面板的身份按行索引保存；排序时关闭它，避免面板跟着错误的行移动。
     if (activeImportDraft) closeModelMetadataImport();
     const nextOrigins = [...modelSlugOriginsRef.current];
@@ -1421,6 +1474,7 @@ function RelayProfileEditor({
     closeModelMetadataImport();
   };
   const beginModelMetadataImport = async (index: number, slug: string) => {
+    if (blockPendingModelEdit()) return;
     // 配置可能还挂在「改名尚未提交」的旧 key 下（resolvePendingModelSlugRenames
     // 的 previousSlug 同源），按行解析而不是按实时名硬查。
     const existingKey = resolveModelMetadataRowKey(importedModelMetadata, {
@@ -1547,7 +1601,6 @@ function RelayProfileEditor({
   };
   // 「重新匹配」：按当前模型名重查内置元数据并重填下方内容（含实时写回行窗口）。
   const rematchBuiltinImport = async (slug: string) => {
-    setImportPrefillSource("builtin");
     if (!slug.trim()) return;
     const querySeq = ++builtinQuerySeqRef.current;
     let match: BuiltinModelMetadataMatch | null = null;
@@ -1569,6 +1622,7 @@ function RelayProfileEditor({
     // 用户把名字改对后按钮状态不更新。
     setBuiltinMatchSlug(slug);
     if (!match?.matched || !match.entry) return;
+    setImportPrefillSource("builtin");
     // 重新匹配只替换当前 draft；窗口后缀是用户显式意图，不能被内置值覆盖。
     const document = builtinEntryToImportDocument(match.entry, modelSlugFromRowName(slug));
     const preview = parseModelMetadataDocument(document, modelSlugFromRowName(slug));
@@ -1595,6 +1649,7 @@ function RelayProfileEditor({
     setMetadataImportError("");
   };
   const removeModelWindowRow = (index: number) => {
+    if (metadataImportTarget?.index === index && blockPendingModelEdit()) return;
     const removedSlug = modelWindowRows[index]?.model.trim() || modelSlugOriginsRef.current[index] || "";
     // 「配置模型」不能被删掉：保存时后端会把 profile.model 合并回 model_list
     // （relay_config::merge_model_into_model_list），删了也会被加回来、看起来像"保存没生效"。
@@ -1649,6 +1704,55 @@ function RelayProfileEditor({
   // 「从上游获取」先列出来勾选（#3338）：已在列表的默认勾上，取消勾选才移除；新增的默认不勾。
   // 留下的行连同窗口、压缩、图片处理原样保留。
   const [upstreamPicker, setUpstreamPicker] = useState<PickerState | null>(null);
+  const [catalogKeyId, setCatalogKeyId] = useState("");
+  const [catalogBusy, setCatalogBusy] = useState(false);
+  const catalogRequest = useRef(0);
+  const latestCatalogRows = useRef(modelWindowRows);
+  useEffect(() => { latestCatalogRows.current = modelWindowRows; }, [modelWindowRows]);
+  const catalogOptions = showApiFields && !profile.noAuth && normalizedApiKeys.apiKeys.length > 1
+    ? normalizedApiKeys.apiKeys.flatMap((entry, i) => entry.apiKey.trim()
+      ? [{ value: entry.id, label: tf("第 {0} 个 Key", [i + 1]) }] : [])
+    : [];
+  const lookupKey = catalogOptions.some(option => option.value === catalogKeyId) ? catalogKeyId : "";
+  const lookupValue = normalizedApiKeys.apiKeys.find(entry =>
+    entry.id === (lookupKey || normalizedApiKeys.activeApiKeyId))?.apiKey;
+  useEffect(() => {
+    setCatalogKeyId("");
+  }, [profile.id, profile.baseUrl, profile.upstreamBaseUrl, profile.protocol, profile.relayMode, profile.noAuth]);
+  // 旧站点或旧凭据的迟到结果不能覆盖刚切换的供应商。
+  useEffect(() => {
+    setUpstreamPicker(null);
+    setCatalogBusy(false);
+    return () => { catalogRequest.current++; };
+  }, [profile.id, profile.baseUrl, profile.upstreamBaseUrl, profile.protocol, profile.relayMode, profile.noAuth,
+    lookupKey, lookupValue]);
+  const fetchCatalog = async () => {
+    if (catalogBusy) return;
+    const lookup = relayProfileForCatalog(profile, lookupKey);
+    if (!lookup) return;
+    const request = ++catalogRequest.current;
+    setCatalogBusy(true);
+    try {
+      const serialized = serializeModelWindowRows(modelWindowRows);
+      const models = await actions.fetchRelayProfileModels({
+        ...lookup,
+        modelList: serialized.modelList,
+        modelWindows: serialized.modelWindows,
+        modelAutoCompact: serialized.modelAutoCompact,
+      });
+      if (request !== catalogRequest.current || !models?.length) return;
+      const existing = latestCatalogRows.current.map(row => row.model.trim()).filter(Boolean);
+      setUpstreamPicker({ rows: pickerRows(existing, models), selected: new Set(existing), query: "", fetched: models.length });
+    } finally {
+      if (request === catalogRequest.current) setCatalogBusy(false);
+    }
+  };
+  useEffect(() => {
+    onPendingUpstreamModelsChange?.(pendingPickerModels(upstreamPicker));
+    return () => {
+      onPendingUpstreamModelsChange?.(null);
+    };
+  }, [upstreamPicker, onPendingUpstreamModelsChange]);
   const [shownApiKeyIds, setShownApiKeyIds] = useState<Record<string, boolean>>({});
   const [showVlmApiKey, setShowVlmApiKey] = useState(false);
   const applyPickedModels = (models: string[]) => {
@@ -1656,7 +1760,10 @@ function RelayProfileEditor({
     const kept = modelWindowRows
       .map((row, index) => ({ row, index }))
       .filter(({ row }) => !row.model.trim() || keep.has(row.model.trim()));
-    if (kept.length !== modelWindowRows.length && metadataImportTarget) closeModelMetadataImport();
+    if (kept.length !== modelWindowRows.length && metadataImportTarget) {
+      if (blockPendingModelEdit()) return;
+      closeModelMetadataImport();
+    }
     const base = kept.map(({ row }) => row);
     modelSlugOriginsRef.current = kept.map(({ index }) => modelSlugOriginsRef.current[index] || "");
     const existing = new Set(base.map((row) => row.model.trim()));
@@ -1955,19 +2062,8 @@ function RelayProfileEditor({
                 </button>
                 <button
                   className="pf-action"
-                  onClick={async () => {
-                    const serializedRows = serializeModelWindowRows(modelWindowRows);
-                    const models = await actions.fetchRelayProfileModels({
-                      ...profile,
-                      modelList: serializedRows.modelList,
-                      modelWindows: serializedRows.modelWindows,
-                      modelAutoCompact: serializedRows.modelAutoCompact,
-                    });
-                    if (models?.length) {
-                      const existing = modelWindowRows.map((row) => row.model.trim()).filter(Boolean);
-                      setUpstreamPicker({ rows: pickerRows(existing, models), selected: new Set(existing), query: "", fetched: models.length });
-                    }
-                  }}
+                  disabled={catalogBusy}
+                  onClick={() => void fetchCatalog()}
                   type="button"
                 >
                   <Download />
@@ -1977,12 +2073,15 @@ function RelayProfileEditor({
                   className="pf-action"
                   disabled={!modelWindowRows.some((row) => row.model.trim())}
                   onClick={() => {
+                    if (blockPendingModelEdit()) return;
                     void appConfirm(t("清空后将移除所有已添加的模型及其窗口配置，保存后生效。确认清空吗？"), {
                       title: t("清空模型列表"),
                       confirmText: t("清空"),
                       danger: true,
                     }).then((ok) => {
-                      if (ok) setModelWindowRows([]);
+                      if (!ok) return;
+                      closeModelMetadataImport();
+                      setModelWindowRows([]);
                     });
                   }}
                   title={t("清空模型")}
@@ -1993,6 +2092,18 @@ function RelayProfileEditor({
                 </button>
               </span>
             </h4>
+            {catalogOptions.length ? (
+              <div className="pf-field">
+                <span>{t("获取模型使用的 Key")}</span>
+                <AppSelect
+                  ariaLabel={t("获取模型使用的 Key")}
+                  disabled={catalogBusy || upstreamPicker !== null}
+                  options={[{ value: "", label: t("当前选中的 Key") }, ...catalogOptions]}
+                  value={lookupKey}
+                  onChange={setCatalogKeyId}
+                />
+              </div>
+            ) : null}
             {upstreamPicker ? (
               <ModelPicker onApply={(models) => applyPickedModels(models)} picker={upstreamPicker} setPicker={setUpstreamPicker} />
             ) : null}
@@ -2028,9 +2139,9 @@ function RelayProfileEditor({
                     />
                   </span>
                   <span className="relay-model-head-bulk">
-                    {t("图片处理")}
+                    {t("发图方式")}
                     <AppSelect
-                      ariaLabel={t("全部模型的图片处理方式")}
+                      ariaLabel={t("全部模型的发图方式")}
                       className="relay-model-bulk-select"
                       disabled={vlmUnsupportedProtocol}
                       menuWidth={160}
@@ -2044,7 +2155,7 @@ function RelayProfileEditor({
                       ]}
                       placeholder={t("全部设为…")}
                       size="sm"
-                      title={t("把所有模型设为同一种图片处理方式")}
+                      title={t("把所有模型设为同一种发图方式")}
                       value=""
                     />
                   </span>
@@ -2081,6 +2192,10 @@ function RelayProfileEditor({
                         const reasoning = resolveModelReasoningLevels(
                           rowMetadataKey ? importedModelMetadata[rowMetadataKey] : undefined,
                           builtinIndex.get(modelMetadataKey(slug))?.supported_reasoning_levels,
+                        );
+                        // 「思考参数」写法：档位单元格与「验证档位」面板共用一份。
+                        const reasoningMode = reasoningParameterMode(
+                          rowMetadataKey ? importedModelMetadata[rowMetadataKey] : undefined,
                         );
                         // 按钮可用性与状态行都从这一个纯函数出（见 model-metadata.ts）。
                         // 面板关闭时不创建导入控件，避免用一个面板级状态为所有行派生按钮状态。
@@ -2185,9 +2300,9 @@ function RelayProfileEditor({
                             />
                           </div>
                           <div className="relay-model-cell relay-model-cell-image">
-                            <span className="relay-model-cell-label">{t("图片处理方式")}</span>
+                            <span className="relay-model-cell-label">{t("发图方式")}</span>
                             <AppSelect
-                              ariaLabel={t("图片处理方式")}
+                              ariaLabel={t("发图方式")}
                               className="text-xs"
                               value={row.imageHandling}
                               disabled={vlmUnsupportedProtocol}
@@ -2205,7 +2320,7 @@ function RelayProfileEditor({
                             <span className="relay-model-cell-label">{t("思考等级")}</span>
                             <ModelReasoningLevelsCell
                               levels={reasoning.levels}
-                              parameterMode={reasoningParameterMode(rowMetadataKey ? importedModelMetadata[rowMetadataKey] : undefined)}
+                              parameterMode={reasoningMode}
                               onParameterModeChange={(mode) => commitModelMetadata(setModelReasoningParameterMode(profile.modelMetadata, rowMetadataKey ?? slug, mode))}
                               inherited={!reasoning.overridden}
                               defaultLevel={reasoning.defaultLevel}
@@ -2245,6 +2360,24 @@ function RelayProfileEditor({
                         </div>
                         {importing ? (
                           <section className="relay-model-import-workbench">
+                            <p className="field-hint relay-model-save-note">{t("先保存此模型，再保存供应商；取消本次模型编辑不会更改已保存的配置。")}</p>
+                            <Field label={t("上游是否收图")}>
+                              <AppSelect
+                                ariaLabel={t("上游是否收图")}
+                                value={importPrefillSource === "builtin" || !Array.isArray(metadataImportPreview?.metadata.input_modalities)
+                                  ? "inherit" : metadataImportPreview.metadata.input_modalities.includes("image") ? "supported" : "unsupported"}
+                                options={[{ value: "inherit", label: t("继承模型默认能力") }, { value: "supported", label: t("支持图像输入") }, { value: "unsupported", label: t("不支持图像输入") }]}
+                                onChange={(value) => {
+                                  const changed = synchronizeModelMetadataImageSupport(metadataImportDocument, slug, value as ModelFastSupportMode, builtinDocument);
+                                  if (!changed) { setMetadataImportError(t("请先修正当前模型的 JSON 配置。")); return; }
+                                  setMetadataImportDocument(changed.document);
+                                  setMetadataImportPreview(changed.preview);
+                                  setImportPrefillSource(changed.document === builtinDocument ? "builtin" : "existing");
+                                  setMetadataImportError("");
+                                }}
+                              />
+                              <p className="field-hint">{t("只为能接收图片的上游开启。自动组要求所有成员支持图片，模型组也可单独指定图像输入模型。")}</p>
+                            </Field>
                             <Field label={t("Fast（priority）支持")}>
                               <AppSelect
                                 ariaLabel={t("Fast（priority）支持")}
@@ -2268,16 +2401,46 @@ function RelayProfileEditor({
                               />
                               <p className="field-hint">{t("按当前供应商逐模型声明。仅在上游支持 service_tier=priority 时选择支持；继承会清除自定义声明，取消不会保存修改。")}</p>
                             </Field>
+                            {profile.protocol === "responses" ? (
+                              <Field label={t("工具模式")}>
+                                <AppSelect
+                                  ariaLabel={t("工具模式")}
+                                  value={modelToolMode(metadataImportPreview?.metadata)}
+                                  options={[
+                                    { value: "inherit", label: t("默认") },
+                                    { value: "direct", label: t("直接调用") },
+                                    { value: "code_mode_only", label: "Code Mode" },
+                                  ]}
+                                  onChange={(value) => {
+                                    const changed = synchronizeModelMetadataToolMode(metadataImportDocument, slug, value as ModelToolMode);
+                                    if (!changed) { setMetadataImportError(t("请先修正当前模型的 JSON 配置。")); return; }
+                                    setMetadataImportDocument(changed.document);
+                                    setMetadataImportPreview(changed.preview);
+                                    setImportPrefillSource(changed.document === builtinDocument ? "builtin" : "existing");
+                                    setMetadataImportError("");
+                                  }}
+                                />
+                                <p className="field-hint">{t("Code Mode 只提供 exec 工具，需原生 Responses 上游支持。不会改动 tool_search 设置。")}</p>
+                              </Field>
+                            ) : null}
                             <div className="form-row">
                               <Field label={t("Responses Lite 支持")}>
                                 <AppSelect value={metadataImportPreview?.metadata.use_responses_lite === true ? "supported" : metadataImportPreview?.metadata.use_responses_lite === false ? "unsupported" : "inherit"}
                                   options={[{ value: "inherit", label: t("继承模型默认能力") }, { value: "supported", label: t("明确支持 Lite") }, { value: "unsupported", label: t("标准 Responses") }]}
                                   onChange={(value) => {
-                                    const changed = synchronizeModelMetadataLiteSupport(metadataImportDocument, slug, value as "inherit" | "supported" | "unsupported");
+                                    const changed = synchronizeModelMetadataLiteSupport(
+                                      metadataImportDocument, slug, value as "inherit" | "supported" | "unsupported",
+                                      builtinDocument,
+                                    );
                                     if (!changed) { setMetadataImportError(t("请先修正当前模型的 JSON 配置。")); return; }
-                                    setMetadataImportDocument(changed.document); setMetadataImportPreview(changed.preview); setImportPrefillSource("existing"); setMetadataImportError("");
+                                    setMetadataImportDocument(changed.document);
+                                    setMetadataImportPreview(changed.preview);
+                                    setImportPrefillSource(changed.document === builtinDocument ? "builtin" : "existing");
+                                    setMetadataImportError("");
                                   }} />
-                                <p className="field-hint">{t("只为已核实支持 Lite 的上游选择支持。")}</p>
+                                <p className="field-hint">{profile.relayMode === "pureApi" && profile.protocol === "responses"
+                                  && metadataImportPreview?.metadata.use_responses_lite == null
+                                  ? t("纯 API 供应商的受管目录默认使用标准 Responses。") : t("只为已核实支持 Lite 的上游选择支持。")}</p>
                               </Field>
                               <Field label={t("Multi Agent 协议")}>
                                 <AppSelect value={modelMultiAgentMode(metadataImportPreview?.metadata)}
@@ -2404,6 +2567,24 @@ function RelayProfileEditor({
                                 </Button>
                               </div>
                             </div>
+                            {gatewayProviderBaseUrl?.trim() ? (
+                              <ModelReasoningVerify
+                                levels={reasoning.levels}
+                                mode={reasoningMode}
+                                model={modelSlugFromRowName(slug)}
+                                open={verifyModel === slug}
+                                onToggle={() => setVerifyModel(verifyModel === slug ? null : slug)}
+                                onApply={(next) => commitModelMetadata(
+                                  setModelReasoningLevelsForSlug(
+                                    profile.modelMetadata,
+                                    rowMetadataKey ?? slug,
+                                    next,
+                                    reasoning.defaultLevel && next.includes(reasoning.defaultLevel) ? reasoning.defaultLevel : null,
+                                  ),
+                                )}
+                                providerId={gatewayProviderId ?? ""}
+                              />
+                            ) : null}
                           </section>
                         ) : null}
                           </>
@@ -2724,7 +2905,7 @@ function RelayProfileEditor({
                     />
                     <span>
                       <strong>{t("本地压缩缓存复用（实验）")}</strong>
-                      <small>{t("仅支持直连供应商，暂不支持经本地服务。实测可改善压缩请求的缓存命中概率，但不保证每次命中，也不保证后置压缩提示不影响摘要质量。缓存按 Key 隔离，切换或轮换 Key 可能降低命中率。未命中供应商缓存时，补回的工具声明会增加输入 token 开销；上游若忽略禁用工具调用要求，可能返回空摘要。默认关闭。")}</small>
+                      <small>{t("实测可改善压缩请求的缓存命中概率，但不保证每次命中，也不保证后置压缩提示不影响摘要质量。缓存按 Key 隔离，切换或轮换 Key 可能降低命中率。未命中供应商缓存时，补回的工具声明会增加输入 token 开销；上游若忽略禁用工具调用要求，可能返回空摘要。默认关闭。")}</small>
                     </span>
                     <ToggleVisual />
                   </label>
@@ -2738,8 +2919,8 @@ function RelayProfileEditor({
                     <input type="checkbox" checked={profile.strictResponsesReasoning === true} onChange={(event) => updateDraft({ strictResponsesReasoning: event.currentTarget.checked })} />
                     <span><strong>{t("严格 Responses 推理历史兼容")}</strong><small>{t("仅当目标上游接受当前账号的加密历史时启用。混合推理只发送可识别的加密信封；占位或无效密文会明确报错。本地记录不变。")}</small></span><ToggleVisual />
                   </label>
-                  <CompatToggles onChange={(patch) => updateDraft(patch)} values={profile} variant="direct" />
                 </> : null}
+                <CompatToggles onChange={(patch) => updateDraft(patch)} values={profile} variant="direct" protocol={profile.protocol} />
                 {profile.relayMode === "pureApi" ? (
                   <label className="switch-row compact relay-switch-row relay-field-pure-api-image-generation">
                     <input type="checkbox" checked={profile.pureApiImageGeneration === true} onChange={(event) => updateDraft({ pureApiImageGeneration: event.currentTarget.checked })} />
@@ -3306,6 +3487,184 @@ function AggregateRelayProfileEditor({
           </Field>
         </div>
       ) : null}
+      {routeTargetOptions.length ? (() => {
+        const stripModelSuffix = (raw: string) => raw.trim().replace(/\[[^\]]*\]$/, "").trim();
+        const memoryRelayId = aggregate.memoryRelayId ?? "";
+        const memoryCandidate = memoryRelayId
+          ? candidates.find((item) => item.id === memoryRelayId)
+          : undefined;
+        const memoryDefaultModel = memoryCandidate ? stripModelSuffix(memoryCandidate.model) : "";
+        const memoryModels = memoryCandidate
+          ? [...new Set([
+            ...(memoryDefaultModel ? [memoryDefaultModel] : []),
+            ...memoryCandidate.modelList
+              .split(/[\r\n,]+/)
+              .map(stripModelSuffix)
+              .filter(Boolean),
+          ])]
+          : [];
+        const followDefaultLabel = memoryDefaultModel
+          ? tf("跟随成员默认模型（{0}）", [memoryDefaultModel])
+          : t("跟随成员默认模型");
+        const renderStageModelControl = (
+          label: string,
+          value: string,
+          onValueChange: (nextValue: string) => void,
+        ) => {
+          const trimmed = value.trim();
+          const hasCatalogModels = memoryModels.length > 0;
+          const options = [
+            { value: "", label: followDefaultLabel },
+            ...memoryModels.map((modelName) => ({ value: modelName, label: modelName })),
+            ...(trimmed && !memoryModels.includes(trimmed)
+              ? [{ value: trimmed, label: trimmed }]
+              : []),
+          ];
+          return (
+            <Field label={label}>
+              {hasCatalogModels ? (
+                <AppSelect
+                  label={label}
+                  onChange={onValueChange}
+                  options={options}
+                  value={trimmed}
+                />
+              ) : (
+                <Input
+                  onChange={(event) => onValueChange(event.currentTarget.value)}
+                  placeholder={memoryDefaultModel || t("留空则跟随成员默认模型")}
+                  value={value}
+                />
+              )}
+            </Field>
+          );
+        };
+        return (
+          <div className="aggregate-default-provider aggregate-memory-member">
+            <Field label={t("记忆成员")}>
+              <AppSelect
+                label={t("记忆成员")}
+                onChange={(value) => updateAggregate({
+                  ...aggregate,
+                  memoryRelayId: value,
+                  memoryExtractModel: value === memoryRelayId ? (aggregate.memoryExtractModel ?? "") : "",
+                  memoryConsolidationModel: value === memoryRelayId ? (aggregate.memoryConsolidationModel ?? "") : "",
+                })}
+                options={[
+                  { value: "", label: t("不单独指定"), hint: t("记忆提取与整合沿用现有路由，不改写 [memories] 配置") },
+                  ...routeTargetOptions.map((option) => {
+                    const candidate = candidates.find((item) => item.id === option.value);
+                    const defaultModel = candidate ? stripModelSuffix(candidate.model) : "";
+                    return {
+                      value: option.value,
+                      label: option.label,
+                      hint: defaultModel ? tf("记忆请求发给它，默认模型 {0}", [defaultModel]) : t("记忆请求发给它"),
+                    };
+                  }),
+                ]}
+                value={memoryRelayId}
+              />
+              {memoryRelayId ? (
+                <div className="aggregate-memory-models">
+                  {renderStageModelControl(
+                    t("记忆提取模型"),
+                    aggregate.memoryExtractModel ?? "",
+                    (nextValue) => updateAggregate({ ...aggregate, memoryExtractModel: nextValue }),
+                  )}
+                  {renderStageModelControl(
+                    t("记忆整合模型"),
+                    aggregate.memoryConsolidationModel ?? "",
+                    (nextValue) => updateAggregate({ ...aggregate, memoryConsolidationModel: nextValue }),
+                  )}
+                </div>
+              ) : null}
+              <p className="field-hint">
+                {t("指定后，Codex++ 会在 config.toml 的 [memories] 中管理 extract_model 与 consolidation_model，并固定发给该成员；若该成员不可用会直接报错，避免静默转给其他成员。")}
+              </p>
+            </Field>
+          </div>
+        );
+      })() : null}
+      {routeTargetOptions.length ? (() => {
+        const stripModelSuffix = (raw: string) => raw.trim().replace(/\[[^\]]*\]$/, "").trim();
+        const titleRelayId = aggregate.titleRelayId ?? "";
+        const titleCandidate = titleRelayId
+          ? candidates.find((item) => item.id === titleRelayId)
+          : undefined;
+        const titleDefaultModel = titleCandidate ? stripModelSuffix(titleCandidate.model) : "";
+        const titleModels = titleCandidate
+          ? [...new Set([
+            ...(titleDefaultModel ? [titleDefaultModel] : []),
+            ...titleCandidate.modelList
+              .split(/[\r\n,]+/)
+              .map(stripModelSuffix)
+              .filter(Boolean),
+          ])]
+          : [];
+        const titleModel = (aggregate.titleModel ?? "").trim();
+        const updateTitleModel = (nextValue: string) => updateAggregate({ ...aggregate, titleModel: nextValue });
+        return (
+          <div className="aggregate-default-provider aggregate-memory-member">
+            <Field label={t("命名成员")}>
+              <AppSelect
+                label={t("命名成员")}
+                onChange={(value) => updateAggregate({
+                  ...aggregate,
+                  titleRelayId: value,
+                  titleModel: value === titleRelayId ? (aggregate.titleModel ?? "") : "",
+                })}
+                options={[
+                  { value: "", label: t("不单独指定"), hint: t("自动命名跟随普通对话的路由") },
+                  ...routeTargetOptions.map((option) => {
+                    const candidate = candidates.find((item) => item.id === option.value);
+                    const defaultModel = candidate ? stripModelSuffix(candidate.model) : "";
+                    return {
+                      value: option.value,
+                      label: option.label,
+                      hint: defaultModel ? tf("命名请求发给它，默认模型 {0}", [defaultModel]) : t("命名请求发给它"),
+                    };
+                  }),
+                ]}
+                value={titleRelayId}
+              />
+              {titleRelayId ? (
+                <div className="aggregate-memory-models">
+                  <Field label={t("自动命名模型")}>
+                    {titleModels.length ? (
+                      <AppSelect
+                        label={t("自动命名模型")}
+                        onChange={updateTitleModel}
+                        options={[
+                          {
+                            value: "",
+                            label: titleDefaultModel
+                              ? tf("跟随成员默认模型（{0}）", [titleDefaultModel])
+                              : t("跟随成员默认模型"),
+                          },
+                          ...titleModels.map((modelName) => ({ value: modelName, label: modelName })),
+                          ...(titleModel && !titleModels.includes(titleModel)
+                            ? [{ value: titleModel, label: titleModel }]
+                            : []),
+                        ]}
+                        value={titleModel}
+                      />
+                    ) : (
+                      <Input
+                        onChange={(event) => updateTitleModel(event.currentTarget.value)}
+                        placeholder={titleDefaultModel || t("留空则跟随成员默认模型")}
+                        value={aggregate.titleModel ?? ""}
+                      />
+                    )}
+                  </Field>
+                </div>
+              ) : null}
+              <p className="field-hint">
+                {t("指定后，Codex 自动命名、重新命名会话的请求固定发给该成员，普通对话不受影响；若该成员不可用会直接报错，避免静默转给其他成员。")}
+              </p>
+            </Field>
+          </div>
+        );
+      })() : null}
       {!modelMode ? <div className="aggregate-routes">
         <div className="aggregate-routes-head">
           <div>
@@ -3383,33 +3742,40 @@ function AggregateRelayProfileEditor({
 
 function SyncedTextarea({
   value,
+  displayValue,
   onValueChange,
   className,
+  readOnly = false,
 }: {
   value: string;
+  displayValue?: string;
   onValueChange: (value: string) => void;
   className?: string;
+  readOnly?: boolean;
 }) {
-  const [localValue, setLocalValue] = useState(value);
+  const shown = displayValue ?? value;
+  const [localValue, setLocalValue] = useState(shown);
   const isFocusedRef = useRef(false);
-  const latestExternalValueRef = useRef(value);
+  const latestExternalValueRef = useRef(shown);
 
   useEffect(() => {
-    latestExternalValueRef.current = value;
-    if (!isFocusedRef.current) {
-      setLocalValue(value);
+    latestExternalValueRef.current = shown;
+    if (!isFocusedRef.current || readOnly) {
+      setLocalValue(shown);
     }
-  }, [value]);
+  }, [shown, readOnly]);
 
   return (
     <Textarea
       className={className}
+      readOnly={readOnly}
       value={localValue}
       onBlur={() => {
         isFocusedRef.current = false;
         setLocalValue(latestExternalValueRef.current);
       }}
       onChange={(event) => {
+        if (readOnly) return;
         const next = event.currentTarget.value;
         setLocalValue(next);
         onValueChange(next);
@@ -3420,6 +3786,32 @@ function SyncedTextarea({
       spellCheck={false}
     />
   );
+}
+
+/** 预览 config.toml / auth.json 时默认掩码凭据值，避免切到「配置预览」或截屏时直接暴露明文密钥。 */
+function maskPreviewSecretValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("...") || /^•+$/.test(trimmed)) return raw;
+  const bearer = /^(\s*Bearer\s+)(.+)$/i.exec(raw);
+  if (bearer) return `${bearer[1]}${maskPreviewSecretValue(bearer[2])}`;
+  if (trimmed.length >= 12) return `${trimmed.slice(0, 6)}...${trimmed.slice(-4)}`;
+  if (trimmed.length >= 5) return `${trimmed.slice(0, 2)}...${trimmed.slice(-2)}`;
+  return "••••";
+}
+
+function maskConfigPreviewSecrets(text: string): string {
+  if (!text) return text;
+  // JSON 凭据字段（auth.json 等）
+  let masked = text.replace(
+    /("(?:openai_api_key|api_key|apikey|access_token|refresh_token|id_token|bearer_token|experimental_bearer_token|authorization)"\s*:\s*")([^"\r\n]+)(")/gi,
+    (_m, pre: string, val: string, suf: string) => `${pre}${maskPreviewSecretValue(val)}${suf}`,
+  );
+  // TOML 凭据键值（config.toml 的 experimental_bearer_token / Authorization 等）
+  masked = masked.replace(
+    /^(\s*(?:["']?)(?:experimental_bearer_token|bearer_token|api_key|openai_api_key|authorization)(?:["']?)\s*=\s*(["']))([^"'\r\n]+)(\2)/gim,
+    (_m, pre: string, _q: string, val: string, suf: string) => `${pre}${maskPreviewSecretValue(val)}${suf}`,
+  );
+  return masked;
 }
 
 export function RelayCommonConfigScreen({ onSave, onBack, onDirtyChange }: {
@@ -3502,7 +3894,17 @@ function RelayFileEditors({
   actions: Actions;
 }) {
   const [fileTab, setFileTab] = useState<"config-preview" | "common-config" | "auth-preview">("config-preview");
+  const [revealSecrets, setRevealSecrets] = useState(false);
+  useEffect(() => {
+    setRevealSecrets(false);
+  }, [profileId]);
   const configPreview = effectiveRelayConfigPreview(profile, form, contextProfile);
+  const maskedConfigPreview = useMemo(() => maskConfigPreviewSecrets(configPreview), [configPreview]);
+  const maskedAuthContents = useMemo(() => maskConfigPreviewSecrets(profile.authContents), [profile.authContents]);
+  const configHasSecrets = maskedConfigPreview !== configPreview;
+  const authHasSecrets = maskedAuthContents !== profile.authContents;
+  const currentTabHasSecrets = (fileTab === "config-preview" && configHasSecrets)
+    || (fileTab === "auth-preview" && authHasSecrets);
   const entries = contextEntriesForProfile(form, contextProfile);
   const fileTabs: Array<{ id: "config-preview" | "common-config" | "auth-preview"; label: string }> = [
     { id: "config-preview", label: t("config.toml 预览") },
@@ -3527,6 +3929,16 @@ function RelayFileEditors({
             </button>
           ))}
         </div>
+        {currentTabHasSecrets ? (
+          <button
+            className="pf-action"
+            onClick={() => setRevealSecrets((value) => !value)}
+            type="button"
+          >
+            {revealSecrets ? <EyeOff /> : <Eye />}
+            {revealSecrets ? t("隐藏凭据") : t("显示完整凭据")}
+          </button>
+        ) : null}
         {fileTab === "common-config" ? (
           <button
             className="pf-action"
@@ -3563,9 +3975,12 @@ function RelayFileEditors({
         <>
           <p className="pf-note">
             {isActive ? t("当前供应商切换后会写入的预览；上下文开关变化会立即反映") : t("切换到此供应商时会写入的预览；上下文开关变化会立即反映")}
+            {configHasSecrets && !revealSecrets ? ` · ${t("已隐藏凭据，点右上角「显示完整凭据」可查看或编辑")}` : ""}
           </p>
           <SyncedTextarea
             className="relay-file-textarea relay-modal-code-editor"
+            displayValue={configHasSecrets && !revealSecrets ? maskedConfigPreview : undefined}
+            readOnly={configHasSecrets && !revealSecrets}
             value={configPreview}
             onValueChange={(value) => {
               const withoutCommon = stripCommonConfigTextFallback(
@@ -3599,9 +4014,12 @@ function RelayFileEditors({
                 ? t("当前使用中：保留此供应商的 auth 存档，避免 Codex 登录密钥覆盖供应商密钥")
                 : t("当前使用中：打开时从 Codex 主目录的 auth.json 回填，保存后会作为此供应商 auth 存档")
               : t("切换到此供应商时会写入 Codex 主目录的 auth.json")}
+            {authHasSecrets && !revealSecrets ? ` · ${t("已隐藏凭据，点右上角「显示完整凭据」可查看或编辑")}` : ""}
           </p>
           <SyncedTextarea
             className="relay-file-textarea relay-modal-code-editor"
+            displayValue={authHasSecrets && !revealSecrets ? maskedAuthContents : undefined}
+            readOnly={authHasSecrets && !revealSecrets}
             value={profile.authContents}
             onValueChange={(value) => onProfileChange(deriveRelayProfileFromFiles({ ...profile, authContents: value }, "auth"))}
           />
@@ -3811,7 +4229,7 @@ function relayCombinedCommonConfig(settings: BackendSettings): string {
 }
 
 /** 直连供应商的独立代理：沿用系统代理（存空）/ 单独代理（存地址）/ 不使用代理（存 `direct`，#3297）。 */
-function DirectProxyField({ proxy }: { proxy: { value: string; error: string | null; onChange: (value: string) => void } }) {
+export function DirectProxyField({ proxy }: { proxy: { value: string; error: string | null; onChange: (value: string) => void } }) {
   // 选了「单独代理」但还没填地址时值仍为空，单独记住这个选择，不然会跳回「沿用系统代理」。
   const [pickedCustom, setPickedCustom] = useState(false);
   const mode: GatewayProxyMode = isDirectProxy(proxy.value) ? "direct" : proxy.value.trim() || pickedCustom ? "custom" : "system";
@@ -3823,7 +4241,7 @@ function DirectProxyField({ proxy }: { proxy: { value: string; error: string | n
   };
   return (
     <div className="pf-field relay-field-proxy">
-      <span>{t("直连独立代理")}</span>
+      <span>{t("直连独立代理")} · {t("仅直连")}</span>
       <div aria-label={t("直连独立代理")} className="pf-seg" role="radiogroup">
         {([
           ["system", t("沿用系统代理")],

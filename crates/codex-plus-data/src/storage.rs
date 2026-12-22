@@ -8,10 +8,15 @@ use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 mod session_paging;
+mod usage_tail;
+use usage_tail::read_rollout_usage_tail;
+#[cfg(test)]
+mod usage_tail_tests;
+pub mod session_retention;
 pub use session_paging::{
     LocalSessionFilter, LocalSessionPage, LocalSessionPager, normalized_project_path,
 };
@@ -74,6 +79,10 @@ pub fn delete_local_from_paths(
     session: &SessionRef,
     codex_home: Option<&Path>,
 ) -> DeleteResult {
+    let _lifecycle = match codex_home.map(session_mutation_guard).transpose() {
+        Ok(guard) => guard,
+        Err(error) => return failed(&session.session_id, error.to_string()),
+    };
     let mut result = failed(
         &session.session_id,
         "Thread not found in local storage".to_string(),
@@ -198,6 +207,17 @@ enum DeleteDisposition {
     Attempted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteIntent {
+    Manual,
+    Retention,
+}
+
+fn session_mutation_guard(home: &Path) -> anyhow::Result<crate::ProviderSyncLifecycleGuard> {
+    crate::try_acquire_provider_sync_lifecycle_guard(Some(home))
+        .map_err(|error| anyhow::anyhow!("local session mutation busy or unavailable: {error}"))
+}
+
 fn codex_thread_filter(db: &Connection) -> anyhow::Result<String> {
     let mut subagent_filters = Vec::new();
     if has_table(db, "thread_spawn_edges")?
@@ -240,6 +260,12 @@ pub struct LocalSession {
     pub updated_at_ms: Option<i64>,
     pub rollout_path: String,
     pub db_path: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub originator: Option<String>,
+    #[serde(default)]
+    pub source_group_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -308,6 +334,10 @@ impl SQLiteStorageAdapter {
     }
 
     pub fn delete_local(&self, session: &SessionRef) -> DeleteResult {
+        let _lifecycle = match self.codex_home.as_deref().map(session_mutation_guard).transpose() {
+            Ok(guard) => guard,
+            Err(error) => return failed(&session.session_id, error.to_string()),
+        };
         self.delete_local_classified(session).0
     }
 
@@ -412,7 +442,7 @@ impl SQLiteStorageAdapter {
         if !self.db_path.exists() {
             return Ok(Vec::new());
         }
-        let db = Connection::open(&self.db_path)?;
+        let db = Connection::open_with_flags(&self.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let query = session_paging::session_query(&db)?;
         let mut stmt = db.prepare(&format!(
             "{query} ORDER BY updated_at_ms DESC, id DESC LIMIT ?1"
@@ -445,15 +475,27 @@ impl SQLiteStorageAdapter {
 
     pub fn undo(&self, token: &str) -> DeleteResult {
         let result = (|| -> anyhow::Result<DeleteResult> {
+            let _lifecycle = self.codex_home.as_deref().map(session_mutation_guard).transpose()?;
+            let _backup_lock = self.backup_store.lock_writes()?;
             let backups = undo_backups(&self.backup_store, token)?;
             let session_id = backups[0]["session_id"].as_str().unwrap_or("").to_string();
+            let mut protection = None;
+            if let Some(home) = self.codex_home.as_deref() {
+                let state = self.backup_store.retention_state(home)?;
+                let ids = session_retention::begin_undo_protection(&state, &backups)?;
+                protection = Some((state, ids));
+            }
             restore_backups(
                 &backups,
                 &self.db_path,
                 &self.allowed_db_paths,
                 self.codex_home.as_deref(),
                 &self.backup_store,
+                None,
             )?;
+            if let Some((state, ids)) = protection {
+                session_retention::finish_undo_protection(&state, &backups, &ids)?;
+            }
             Ok(DeleteResult {
                 status: DeleteStatus::Undone,
                 session_id,
@@ -645,7 +687,7 @@ impl SQLiteStorageAdapter {
                 thread_id,
                 rollout_path,
                 rollout,
-            }) => match read_rollout_usage_tail(&rollout, USAGE_TAIL_EVENT_LIMIT) {
+            }) => match read_rollout_usage_tail(&rollout) {
                 Ok(events) => json!({
                     "status": "ok",
                     "session_id": thread_id,
@@ -775,50 +817,13 @@ impl SQLiteStorageAdapter {
         session: &SessionRef,
     ) -> anyhow::Result<DeleteResult> {
         let thread_id = normalize_codex_thread_id(&session.session_id);
-        let thread_rows = select_dicts(db, "SELECT * FROM threads WHERE id = ?1", &[&thread_id])?;
-        if thread_rows.is_empty() {
+        let mut tables = codex_thread_backup_rows(db, &thread_id, DeleteIntent::Manual)?;
+        if tables["threads"].as_array().unwrap().is_empty() {
             return Ok(failed(
                 &session.session_id,
                 "Thread not found in local storage".to_string(),
             ));
         }
-        let mut tables = Map::new();
-        tables.insert("threads".to_string(), Value::Array(thread_rows));
-        backup_related_rows(
-            db,
-            &mut tables,
-            "thread_dynamic_tools",
-            "thread_id = ?1",
-            &[&thread_id],
-        )?;
-        backup_related_rows(
-            db,
-            &mut tables,
-            "thread_goals",
-            "thread_id = ?1",
-            &[&thread_id],
-        )?;
-        backup_related_rows(
-            db,
-            &mut tables,
-            "thread_spawn_edges",
-            "parent_thread_id = ?1 OR child_thread_id = ?1",
-            &[&thread_id],
-        )?;
-        backup_related_rows(
-            db,
-            &mut tables,
-            "stage1_outputs",
-            "thread_id = ?1",
-            &[&thread_id],
-        )?;
-        backup_related_rows(
-            db,
-            &mut tables,
-            "agent_job_items",
-            "assigned_thread_id = ?1",
-            &[&thread_id],
-        )?;
         let (file_sources, unreadable_rollouts) =
             rollout_file_sources(tables.get("threads").and_then(Value::as_array));
         if !unreadable_rollouts.is_empty() {
@@ -832,10 +837,14 @@ impl SQLiteStorageAdapter {
             self.codex_home.as_deref(),
             &thread_id,
             &file_sources,
+            DeleteIntent::Manual,
         )? {
+            // 引用方只报 UUID 时用户无从下手（#3796）：能查到标题就带上，
+            // 并明确给出处理路径——先删引用方，再删本会话。
+            let who = dependent_display(db, &dependent);
             return Ok(failed(
                 &thread_id,
-                format!("forked history still references it (referenced by {dependent})"),
+                format!("forked history still references it (referenced by {who})；请先删除该会话，再删除本会话"),
             ));
         }
         self.add_thread_sidebar_backups(&mut tables, &thread_id)?;
@@ -851,23 +860,7 @@ impl SQLiteStorageAdapter {
                 self.backup_store.source_file_unchanged(file)?;
             }
             let tx = db.transaction()?;
-            delete_related_rows(&tx, "thread_dynamic_tools", "thread_id = ?1", &[&thread_id])?;
-            delete_related_rows(&tx, "thread_goals", "thread_id = ?1", &[&thread_id])?;
-            delete_related_rows(
-                &tx,
-                "thread_spawn_edges",
-                "parent_thread_id = ?1 OR child_thread_id = ?1",
-                &[&thread_id],
-            )?;
-            delete_related_rows(&tx, "stage1_outputs", "thread_id = ?1", &[&thread_id])?;
-            if has_table(&tx, "agent_job_items")?
-                && has_columns(&tx, "agent_job_items", &["assigned_thread_id"])?
-            {
-                tx.execute(
-                    "UPDATE agent_job_items SET assigned_thread_id = NULL WHERE assigned_thread_id = ?1",
-                    [&thread_id],
-                )?;
-            }
+            delete_codex_thread_related_rows(&tx, &thread_id, None)?;
             tx.execute("DELETE FROM threads WHERE id = ?1", [&thread_id])?;
             tx.commit()?;
             Ok(())
@@ -1253,42 +1246,10 @@ const USAGE_TAIL_MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// 返回给渲染侧的 token_count 事件条数上限，够算速度与最近一轮用量即可。
 const USAGE_TAIL_EVENT_LIMIT: usize = 24;
 
-/// 只读 rollout 尾部，取出最近的 `token_count` 事件。
-fn read_rollout_usage_tail(rollout: &Path, limit: usize) -> anyhow::Result<Vec<Value>> {
-    let file = File::open(rollout)?;
-    let len = file.metadata()?.len();
-    let mut window = USAGE_TAIL_INITIAL_BYTES;
-    loop {
-        let start = len.saturating_sub(window);
-        let mut events = Vec::new();
-        read_rollout_usage_window(&file, start, limit, &mut events)?;
-        // 至少两条事件渲染侧才算得出输出吞吐。还要找到真实轮边界：
-        // total_token_usage 是会话累计，不能靠输出计数回落判断换轮。
-        let latest_turn_known = events
-            .last()
-            .and_then(|event| event.get("turn_id"))
-            .and_then(Value::as_str)
-            .is_some();
-        // 到顶或已经从头开始读时不再尝试，避免退化成整文件解析。
-        if events.len() >= 2 && latest_turn_known || start == 0 || window >= USAGE_TAIL_MAX_BYTES {
-            return Ok(events);
-        }
-        window = (window * 4).min(USAGE_TAIL_MAX_BYTES);
-    }
-}
-
-fn read_rollout_usage_window(
-    file: &File,
-    start: u64,
-    limit: usize,
-    out: &mut Vec<Value>,
-) -> anyhow::Result<()> {
-    let mut handle = file.try_clone()?;
-    handle.seek(SeekFrom::Start(start))?;
-    let mut buffer = Vec::new();
-    handle.read_to_end(&mut buffer)?;
-    // 起始处多半落在行中间；UTF-8 的续字节不会等于 b'\n'，按字节切行不会切坏字符。
-    let text = String::from_utf8_lossy(&buffer);
+fn parse_rollout_usage_window(buffer: &[u8], start: u64, limit: usize) -> Vec<Value> {
+    let mut out = std::collections::VecDeque::<Value>::new();
+    // start 非零时 buffer 包含起点前一字节。越过首个换行，只解析完整行。
+    let text = String::from_utf8_lossy(buffer);
     let mut lines = text.split('\n');
     if start > 0 {
         lines.next();
@@ -1341,7 +1302,7 @@ fn read_rollout_usage_window(
             ) => {
                 // 起始标记可能在尾部窗口之外，结束标记仍可确认它前面的用量归属。
                 if let Some(id) = turn_id {
-                    for event in &mut out[segment_start..] {
+                    for event in out.iter_mut().skip(segment_start) {
                         if event.get("turn_id").is_none() {
                             event["turn_id"] = json!(id);
                         }
@@ -1354,13 +1315,14 @@ fn read_rollout_usage_window(
             _ => {}
         }
         if let Some(event) = rollout_usage_event(&value, current_turn_id.as_deref()) {
-            out.push(event);
+            out.push_back(event);
+            if out.len() > limit {
+                out.pop_front();
+                segment_start = segment_start.saturating_sub(1);
+            }
         }
     }
-    if out.len() > limit {
-        out.drain(..out.len() - limit);
-    }
-    Ok(())
+    out.into()
 }
 
 fn rollout_usage_event(value: &Value, turn_id: Option<&str>) -> Option<Value> {
@@ -1444,18 +1406,35 @@ fn restore_backups(
     allowed_db_paths: &[PathBuf],
     codex_home: Option<&Path>,
     backup_store: &BackupStore,
+    missing: Option<&[Map<String, Value>]>,
 ) -> anyhow::Result<()> {
     // 所有清单先完整校验；损坏的后续备份不能在前一份已经恢复后才被发现。
     for backup in backups {
         validate_restore_backup(backup)?;
     }
-    for backup in backups {
-        let tables = backup["tables"].as_object().unwrap();
+    // 只有中断的自动清理会提供差集。即使 threads 行无需插入，文件归属仍以完整清单为准。
+    anyhow::ensure!(
+        missing.is_none_or(|parts| parts.len() == backups.len()),
+        "incomplete restore plan"
+    );
+    let parts = backups.iter().enumerate().map(|(index, backup)| {
+        let tables = missing.map_or_else(
+            || backup["tables"].as_object().unwrap(),
+            |parts| &parts[index],
+        );
+        (backup, tables)
+    });
+    for (backup, tables) in parts.clone() {
         let source_db = backup_source_db(backup, fallback_db_path, allowed_db_paths)?;
         let db = Connection::open_with_flags(&source_db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        detect_restore_conflicts(&db, tables)?;
+        if missing.is_some() {
+            session_retention::verify_partial_restore_rows(&db, backup, tables)?;
+        } else {
+            detect_restore_conflicts(&db, tables)?;
+        }
         detect_file_restore_conflicts(
             tables,
+            backup["tables"].as_object().unwrap(),
             backup_store,
             backup["token"].as_str().unwrap_or(""),
         )?;
@@ -1478,11 +1457,13 @@ fn restore_backups(
         }
     }
 
-    for backup in backups {
-        let tables = backup["tables"].as_object().unwrap();
+    for (backup, tables) in parts {
         let source_db = backup_source_db(backup, fallback_db_path, allowed_db_paths)?;
         let mut db = Connection::open_with_flags(&source_db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let tx = db.transaction()?;
+        if missing.is_some() {
+            session_retention::verify_partial_restore_rows(&tx, backup, tables)?;
+        }
         restore_rows(&tx, tables)?;
         tx.commit()?;
         if let Some(files) = tables.get("__files").and_then(Value::as_array) {
@@ -1592,7 +1573,8 @@ pub(crate) fn has_table(db: &Connection, table: &str) -> anyhow::Result<bool> {
             [table],
             |_| Ok(()),
         )
-        .is_ok())
+        .optional()?
+        .is_some())
 }
 
 fn has_columns(db: &Connection, table: &str, columns: &[&str]) -> anyhow::Result<bool> {
@@ -1614,6 +1596,23 @@ pub(crate) fn select_dicts(
     sql: &str,
     params: &[&dyn ToSql],
 ) -> anyhow::Result<Vec<Value>> {
+    select_dicts_with_intent(db, sql, params, DeleteIntent::Manual)
+}
+
+pub(crate) fn select_retention_dicts(
+    db: &Connection,
+    sql: &str,
+    params: &[&dyn ToSql],
+) -> anyhow::Result<Vec<Value>> {
+    select_dicts_with_intent(db, sql, params, DeleteIntent::Retention)
+}
+
+fn select_dicts_with_intent(
+    db: &Connection,
+    sql: &str,
+    params: &[&dyn ToSql],
+    intent: DeleteIntent,
+) -> anyhow::Result<Vec<Value>> {
     let mut stmt = db.prepare(sql)?;
     let columns: Vec<String> = stmt
         .column_names()
@@ -1623,7 +1622,15 @@ pub(crate) fn select_dicts(
     let rows = stmt.query_map(params, |row| {
         let mut data = Map::new();
         for (index, column) in columns.iter().enumerate() {
-            data.insert(column.clone(), sql_value_to_json(row.get_ref(index)?));
+            let value = row.get_ref(index)?;
+            if intent == DeleteIntent::Retention
+                && (matches!(value, ValueRef::Blob(_))
+                    || matches!(value, ValueRef::Text(bytes) if std::str::from_utf8(bytes).is_err())
+                    || matches!(value, ValueRef::Real(value) if !value.is_finite()))
+            {
+                return Err(rusqlite::Error::InvalidColumnType(index, column.clone(), value.data_type()));
+            }
+            data.insert(column.clone(), sql_value_to_json(value));
         }
         Ok(Value::Object(data))
     })?;
@@ -1731,7 +1738,7 @@ fn validate_restore_tables(tables: &Map<String, Value>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_restore_backup(backup: &Value) -> anyhow::Result<()> {
+pub(crate) fn validate_restore_backup(backup: &Value) -> anyhow::Result<()> {
     if backup
         .get("session_id")
         .and_then(Value::as_str)
@@ -1867,7 +1874,8 @@ fn restore_row_conflicts(
             refs.as_slice(),
             |_| Ok(()),
         )
-        .is_ok())
+        .optional()?
+        .is_some())
 }
 
 fn restore_conflict_key_columns<'a>(table: &str, row: &'a Map<String, Value>) -> Vec<&'a String> {
@@ -1896,13 +1904,14 @@ fn restore_conflict_key_columns<'a>(table: &str, row: &'a Map<String, Value>) ->
 
 fn detect_file_restore_conflicts(
     tables: &Map<String, Value>,
+    original: &Map<String, Value>,
     backup_store: &BackupStore,
     token: &str,
 ) -> anyhow::Result<()> {
     let Some(files) = tables.get("__files").and_then(Value::as_array) else {
         return Ok(());
     };
-    let allowed_paths = allowed_backup_file_paths(tables);
+    let allowed_paths = allowed_backup_file_paths(original);
     for file in files {
         if let Some(path) = file.get("path").and_then(Value::as_str) {
             if !allowed_paths.contains(path) {
@@ -2031,6 +2040,64 @@ fn delete_related_rows(
     Ok(())
 }
 
+const CODEX_THREAD_RELATED_ROWS: [(&str, &str); 5] = [
+    ("thread_dynamic_tools", "thread_id = ?1"),
+    ("thread_goals", "thread_id = ?1"),
+    ("thread_spawn_edges", "parent_thread_id = ?1 OR child_thread_id = ?1"),
+    ("stage1_outputs", "thread_id = ?1"),
+    ("agent_job_items", "assigned_thread_id = ?1"),
+];
+
+fn codex_thread_backup_rows(
+    db: &Connection,
+    id: &str,
+    intent: DeleteIntent,
+) -> anyhow::Result<Map<String, Value>> {
+    let threads = select_dicts_with_intent(db, "SELECT * FROM threads WHERE id = ?1", &[&id], intent)?;
+    let empty = threads.is_empty();
+    let mut tables = Map::new();
+    tables.insert("threads".into(), Value::Array(threads));
+    if !empty {
+        for (table, clause) in CODEX_THREAD_RELATED_ROWS {
+            if has_table(db, table)? {
+                let rows = select_dicts_with_intent(
+                    db, &format!("SELECT * FROM \"{table}\" WHERE {clause}"), &[&id], intent,
+                )?;
+                tables.insert(table.into(), Value::Array(rows));
+            }
+        }
+    }
+    Ok(tables)
+}
+
+fn delete_codex_thread_related_rows(
+    db: &Connection,
+    id: &str,
+    expected: Option<&Map<String, Value>>,
+) -> anyhow::Result<()> {
+    for (table, clause) in CODEX_THREAD_RELATED_ROWS {
+        let affected = if table == "agent_job_items" {
+            if has_table(db, table)? && has_columns(db, table, &["assigned_thread_id"])? {
+                db.execute(
+                    "UPDATE agent_job_items SET assigned_thread_id = NULL WHERE assigned_thread_id = ?1",
+                    [id],
+                )?
+            } else {
+                0
+            }
+        } else if has_table(db, table)? {
+            db.execute(&format!("DELETE FROM \"{table}\" WHERE {clause}"), [id])?
+        } else {
+            0
+        };
+        if let Some(expected) = expected {
+            let backed_up = expected.get(table).and_then(Value::as_array).map_or(0, Vec::len);
+            anyhow::ensure!(affected == backed_up, "related retention rows changed: {table}");
+        }
+    }
+    Ok(())
+}
+
 /// 为 threads 行里的每个 rollout 文件生成 `__files` 备份条目。
 ///
 /// issue #162：WSL 模式下 codex 写入 `threads.rollout_path` 的是 WSL 视角路径
@@ -2047,6 +2114,7 @@ fn find_history_base_dependent(
     codex_home: Option<&Path>,
     thread_id: &str,
     file_sources: &[BackupFileSource],
+    intent: DeleteIntent,
 ) -> anyhow::Result<Option<String>> {
     use std::collections::HashMap;
 
@@ -2060,7 +2128,7 @@ fn find_history_base_dependent(
         if let Some(id) = rollout_uuid_from_path(&source.path) {
             targets.insert(id);
         }
-        if let Some((meta_id, _)) = read_rollout_meta_ids(&source.path) {
+        if let Some((meta_id, _)) = history_scan_meta(&source.path, intent)? {
             if let Some(id) = meta_id {
                 targets.insert(id);
             }
@@ -2083,6 +2151,23 @@ fn find_history_base_dependent(
             let (other_id, raw_path) = row?;
             let raw_path = raw_path.trim();
             if raw_path.is_empty() {
+                anyhow::ensure!(intent == DeleteIntent::Manual, "unverified rollout reference");
+                continue;
+            }
+            if intent == DeleteIntent::Retention {
+                let candidate = PathBuf::from(raw_path);
+                anyhow::ensure!(
+                    candidate.is_absolute() && !candidate.components().any(|c| c == std::path::Component::ParentDir)
+                        && crate::retention_state::checked_entry(&candidate, false)?.is_some(),
+                    "unverified rollout reference"
+                );
+                let key = fs::canonicalize(&candidate)?;
+                if target_paths.contains(&key) {
+                    return Ok(Some(other_id));
+                }
+                if seen_paths.insert(key) {
+                    candidates.push((Some(other_id), candidate));
+                }
                 continue;
             }
             for view in std::iter::once(raw_path.to_string()).chain(wsl_path_alternative(raw_path)) {
@@ -2099,7 +2184,11 @@ fn find_history_base_dependent(
     }
     if let Some(home) = codex_home {
         for folder in ["sessions", "archived_sessions"] {
-            collect_rollout_files(&home.join(folder), &mut seen_paths, &mut candidates);
+            if intent == DeleteIntent::Retention {
+                session_retention::collect_retention_rollouts(&home.join(folder), &mut seen_paths, &mut candidates)?;
+            } else {
+                collect_rollout_files(&home.join(folder), &mut seen_paths, &mut candidates);
+            }
         }
     }
 
@@ -2107,9 +2196,12 @@ fn find_history_base_dependent(
     let mut parent_of: HashMap<uuid::Uuid, uuid::Uuid> = HashMap::new();
     let mut direct_edges: Vec<(String, uuid::Uuid)> = Vec::new();
     for (db_id, path) in &candidates {
-        let Some((meta_id, history_base)) = read_rollout_meta_ids(path) else {
+        let Some((meta_id, history_base)) = history_scan_meta(path, intent)? else {
             continue;
         };
+        if intent == DeleteIntent::Retention && meta_id.is_some_and(|id| targets.contains(&id)) {
+            return Ok(Some("unowned continuation rollout".into()));
+        }
         let Some(base_uuid) = history_base else {
             continue;
         };
@@ -2157,6 +2249,38 @@ fn find_history_base_dependent(
         }
     }
     Ok(None)
+}
+
+/// 把引用方标识展示成「标题 (id)」；查不到标题（引用方是孤儿 rollout 或不在当前库）
+/// 时原样返回 id（#3796）。
+fn dependent_display(db: &Connection, dependent: &str) -> String {
+    let Ok(uuid) = uuid::Uuid::parse_str(dependent.trim()) else {
+        return dependent.to_string();
+    };
+    let Ok(title) = db.query_row(
+        "SELECT title FROM threads WHERE id = ?1 LIMIT 1",
+        [dependent.trim()],
+        |row| row.get::<_, String>(0),
+    ) else {
+        return dependent.to_string();
+    };
+    let title = title.trim();
+    if title.is_empty() {
+        return dependent.to_string();
+    }
+    format!("「{title}」({uuid})")
+}
+
+fn history_scan_meta(
+    path: &Path,
+    intent: DeleteIntent,
+) -> anyhow::Result<Option<(Option<uuid::Uuid>, Option<uuid::Uuid>)>> {
+    if intent == DeleteIntent::Manual {
+        Ok(read_rollout_meta_ids(path))
+    } else {
+        let (id, base) = session_retention::strict_rollout_meta(path)?;
+        Ok(Some((Some(id), base)))
+    }
 }
 
 fn canonical_or_raw(path: &Path) -> PathBuf {
@@ -2533,7 +2657,7 @@ mod history_base_delete_guard_tests {
     fn create_threads_db(path: &Path) -> Connection {
         let db = Connection::open(path).unwrap();
         db.execute_batch(
-            "CREATE TABLE threads (
+            "CREATE TABLE IF NOT EXISTS threads (
                 id TEXT PRIMARY KEY,
                 rollout_path TEXT NOT NULL,
                 title TEXT NOT NULL DEFAULT ''
@@ -2663,6 +2787,81 @@ mod history_base_delete_guard_tests {
             result.message
         );
         assert!(leaf_path.exists(), "被拒绝时不应删除 rollout 文件");
+    }
+
+    /// issue #3796：拒绝删除时提示要能操作——引用方是本地库里的会话就带标题，
+    /// 是查不到的孤儿 rollout 时至少保留 id。
+    #[test]
+    fn forked_history_block_message_names_referencing_thread_title() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".codex");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let db_path = home.join("state_5.sqlite");
+        let db = create_threads_db(&db_path);
+
+        let logical = "00000000-0000-4000-8000-000000000c01";
+        let leaf_seg = "00000000-0000-4000-8000-000000000c02";
+        let external = "00000000-0000-4000-8000-000000000c03";
+        let leaf_path = sessions.join(format!("rollout-2026-12-03T10-00-00-{leaf_seg}.jsonl"));
+        let external_path = sessions.join(format!("rollout-2026-12-03T11-00-00-{external}.jsonl"));
+        write_meta(&leaf_path, json!({ "id": logical }));
+        write_meta(
+            &external_path,
+            json!({"id": external, "history_base": {"thread_id": logical}}),
+        );
+        db.execute(
+            "INSERT INTO threads (id, rollout_path, title) VALUES (?1, ?2, ?3)",
+            [logical, leaf_path.to_str().unwrap(), "目标会话"],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads (id, rollout_path, title) VALUES (?1, ?2, ?3)",
+            [external, external_path.to_str().unwrap(), "外部分支会话"],
+        )
+        .unwrap();
+        drop(db);
+
+        let adapter = SQLiteStorageAdapter::new(
+            db_path.clone(),
+            BackupStore::new(temp.path().join("backups")),
+        )
+        .with_codex_home(home.clone());
+        let result = adapter.delete_local(&SessionRef::new(logical, "conversation").unwrap());
+        assert_eq!(result.status, DeleteStatus::Failed);
+        assert!(
+            result.message.contains("外部分支会话"),
+            "引用方在本地库里时应带标题：{}",
+            result.message
+        );
+        assert!(
+            result.message.contains("请先删除该会话"),
+            "应给出处理路径：{}",
+            result.message
+        );
+
+        // 引用方只剩孤儿 rollout（库里没行）：消息仍含 id，便于对照排查。
+        let db = create_threads_db(&db_path);
+        // 孤儿场景要求库里没有引用方行：清掉第一段插入的两行后只保留目标会话。
+        db.execute("DELETE FROM threads", []).unwrap();
+        db.execute(
+            "INSERT INTO threads (id, rollout_path, title) VALUES (?1, ?2, ?3)",
+            [logical, leaf_path.to_str().unwrap(), "目标会话"],
+        )
+        .unwrap();
+        drop(db);
+        let adapter = SQLiteStorageAdapter::new(
+            db_path,
+            BackupStore::new(temp.path().join("backups")),
+        )
+        .with_codex_home(home);
+        let result = adapter.delete_local(&SessionRef::new(logical, "conversation").unwrap());
+        assert_eq!(result.status, DeleteStatus::Failed);
+        assert!(
+            result.message.contains(external),
+            "孤儿 rollout 引用时至少应保留 id：{}",
+            result.message
+        );
     }
 
     #[test]

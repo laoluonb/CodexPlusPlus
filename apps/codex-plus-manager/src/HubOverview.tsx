@@ -14,6 +14,7 @@ import {
   type GatewayPayload,
   type RouteRecordView,
   type UsageSummary,
+  allGroups,
 } from "./gateway-model";
 import { hubAgents, hubLinks, hubPoolState, hubProviders, hubTotals, routeRecordsByEntry, successRate, type CodexSummary, type HubLink } from "./hub-overview-model";
 import { APP_LOGO_URL, Avatar, GatewayLoadError, KeyCount, MemberStatusLabel, makeRun, type Notify, type Run } from "./gateway-ui";
@@ -55,7 +56,8 @@ export function HubOverview({
     () => (usage ? new Map(usage.byProvider.map((group) => [group.key, group.calls])) : null),
     [usage],
   );
-  const agents = hubAgents(payload, codex);
+  // 侧栏「显示的 Agent」已经不包含 Grok：总览里只在已接入本地服务时展示它，未接入时不再占一行灰项。
+  const agents = hubAgents(payload, codex).filter((agent) => agent.id !== "grok" || agent.enabled);
   const providers = hubProviders(payload, callsByProvider);
   // 连线的「活跃」改由真实请求决定：有请求在进行的连线流动，每条请求一颗来回的光点。
   const links = hubLinks(agents, providers).map((link) => (link.tone === "live" ? { ...link, tone: "idle" as const } : link));
@@ -141,11 +143,11 @@ export function HubOverview({
                 t("按模型名路由"),
                 t("协议互转"),
                 payload?.gateway.keyPolicy.mode === "roundRobin" ? t("逐请求轮换 Key") : t("会话粘性 Key"),
-                ...(payload?.groups.length ? [tf("{0} 个模型组", [payload.groups.length])] : []),
+                ...(allGroups(payload).length ? [tf("{0} 个模型组", [allGroups(payload).length])] : []),
               ].join(" · ")}
             </p>
             <dl>
-              <div><dt>{t("请求")}</dt><dd>{totals.requests}</dd></div>
+              <div title={t("本次启动后经过本地服务的近期请求数")}><dt>{t("近期请求")}</dt><dd>{totals.requests}</dd></div>
               <div><dt>{t("换上游")}</dt><dd data-tone={totals.rerouted ? "warn" : undefined}>{totals.rerouted}</dd></div>
               <div><dt>{t("冷却 Key")}</dt><dd data-tone={totals.coolingKeys ? "warn" : undefined}>{totals.coolingKeys}</dd></div>
               <div><dt>{t("熔断")}</dt><dd data-tone={totals.openBreakers ? "err" : undefined}>{totals.openBreakers}</dd></div>

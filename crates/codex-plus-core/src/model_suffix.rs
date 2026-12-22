@@ -349,6 +349,22 @@ pub fn requires_bundled_metadata_catalog(slug: &str) -> bool {
     resolve_builtin_metadata(slug).is_some()
 }
 
+/// 内置/运行时元数据里该模型是否已经自带非空速度档位（Fast / priority）。
+/// 供官方登录池判断是否还需要从 `gpt62-model-metadata-compat.json` 补齐默认 Fast 档位。
+pub fn builtin_model_has_service_tiers(slug: &str) -> bool {
+    let Some(metadata) = resolve_builtin_metadata(slug) else {
+        return false;
+    };
+    let has_non_empty = |key: &str| {
+        metadata
+            .entry
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    };
+    has_non_empty("service_tiers") || has_non_empty("additional_speed_tiers")
+}
+
 pub fn model_ui_metadata(slug: &str) -> Option<Value> {
     model_ui_metadata_with_override(slug, None)
 }
@@ -373,8 +389,10 @@ pub fn model_ui_metadata_with_override(slug: &str, user_override: Option<&Value>
             }
         }
     }
-    let fast_mode = user_override.and_then(|user| user.get("codex_plus_fast_support"));
-    apply_model_fast_support(&mut metadata, fast_mode);
+    let fast_override = user_override.and_then(model_fast_override);
+    if let Some(supported) = fast_override {
+        apply_model_fast_support(&mut metadata, supported);
+    }
     let levels = metadata
         .get("supported_reasoning_levels")
         .and_then(Value::as_array)
@@ -505,20 +523,22 @@ pub fn model_ui_metadata_with_override(slug: &str, user_override: Option<&Value>
     }
     // 内置空数组不代表用户禁用；只有用户 JSON 中明确的数组才覆盖硬名单。
     // 此标记仅属于 /model-catalog 的 UI 响应，不写入原生 models.json。
-    if let Some(user) = user_override {
-        let declaration = match fast_mode.and_then(Value::as_str) {
-            Some("supported") => Some(true),
-            Some("unsupported") => Some(false),
-            _ => user.get("service_tiers").and_then(Value::as_array)
-                .map(|tiers| tiers.iter().any(|tier| model_speed_tier_is(tier, "priority")))
-                .or_else(|| user.get("additional_speed_tiers").and_then(Value::as_array)
-                    .map(|tiers| tiers.iter().any(|tier| model_speed_tier_is(tier, "fast")))),
-        };
-        if let Some(supported) = declaration {
-            ui["prioritySupportOverride"] = json!(supported);
-        }
+    if let Some(supported) = fast_override {
+        ui["prioritySupportOverride"] = json!(supported);
     }
     Some(ui)
+}
+
+/// 只读供应商显式覆盖的字段，不把模板继承的另一种档位格式当成用户声明。
+pub(crate) fn model_fast_override(user: &serde_json::Map<String, Value>) -> Option<bool> {
+    match user.get("codex_plus_fast_support").and_then(Value::as_str) {
+        Some("supported") => Some(true),
+        Some("unsupported") => Some(false),
+        _ => user.get("service_tiers").and_then(Value::as_array)
+            .map(|tiers| tiers.iter().any(|tier| model_speed_tier_is(tier, "priority")))
+            .or_else(|| user.get("additional_speed_tiers").and_then(Value::as_array)
+                .map(|tiers| tiers.iter().any(|tier| model_speed_tier_is(tier, "fast")))),
+    }
 }
 
 pub(crate) fn model_speed_tier_is(tier: &Value, expected: &str) -> bool {
@@ -527,12 +547,7 @@ pub(crate) fn model_speed_tier_is(tier: &Value, expected: &str) -> bool {
 }
 
 /// 生成原生 catalog 和 UI 元数据共用解释；私有声明不进入 Codex 的模型 schema。
-pub(crate) fn apply_model_fast_support(model: &mut Value, declaration: Option<&Value>) {
-    let supported = match declaration.and_then(Value::as_str) {
-        Some("supported") => true,
-        Some("unsupported") => false,
-        _ => return,
-    };
+pub(crate) fn apply_model_fast_support(model: &mut Value, supported: bool) {
     for (field, tier, added) in [
         ("service_tiers", "priority", json!({"id":"priority", "name":"Fast", "description":"Priority processing declared for this provider."})),
         ("additional_speed_tiers", "fast", json!("fast")),
@@ -633,7 +648,14 @@ fn resolve_builtin_metadata_at(slug: &str, stage: LookupStage) -> Option<Resolve
             entry,
         });
     }
-    bundled_template_entry(slug, stage).map(|entry| ResolvedBuiltinMetadata {
+    let mut entry = bundled_template_entry(slug, stage)?;
+    // 与 20-menu.js 的两个内置 Fast 模型一致。旧静态目录没有完整的 priority
+    // 声明，0.178 起即使开关亮着，CLI 也会丢弃该档位。仅补精确匹配的静态
+    // 条目，不污染作为其它模型底板的首条模板，也不改官方实时缓存。
+    if slug.eq_ignore_ascii_case("gpt-5.5") || slug.eq_ignore_ascii_case("gpt-5.4") {
+        apply_model_fast_support(&mut entry, true);
+    }
+    Some(ResolvedBuiltinMetadata {
         slug: slug.to_string(),
         source: "官方内置",
         entry,
@@ -724,7 +746,7 @@ pub fn build_model_catalog_json(
     entries: &[ModelCatalogEntry],
     fallback_window: Option<u64>,
 ) -> String {
-    build_model_catalog_json_with_capabilities(entries, fallback_window, None, None, false, None)
+    build_model_catalog_json_with_template(entries, fallback_window, None)
 }
 
 /// 使用指定模板（或内置 bundled 模板）构建 catalog。
@@ -734,7 +756,10 @@ pub fn build_model_catalog_json_with_template(
     fallback_window: Option<u64>,
     template: Option<&Value>,
 ) -> String {
-    build_model_catalog_json_with_capabilities(entries, fallback_window, template, None, false, None)
+    build_model_catalog_json_with_capabilities(
+        entries, fallback_window, |_| template.cloned().map(|value| (value, false)),
+        None, false, None, false,
+    )
 }
 
 /// 使用显式 provider capability 构建 catalog。
@@ -748,10 +773,11 @@ pub fn build_model_catalog_json_with_template(
 pub(crate) fn build_model_catalog_json_with_capabilities(
     entries: &[ModelCatalogEntry],
     fallback_window: Option<u64>,
-    template: Option<&Value>,
+    template: impl Fn(&str) -> Option<(Value, bool)>,
     use_responses_lite_override: Option<bool>,
     deepseek_metadata: bool,
     provider_multi_agent: Option<&str>,
+    chat_completions: bool,
 ) -> String {
     let models: Vec<Value> = entries
         .iter()
@@ -761,11 +787,20 @@ pub(crate) fn build_model_catalog_json_with_capabilities(
                 deepseek_model_template_entry(&entry.slug)
                     .unwrap_or_else(|| model_template_entry(&entry.slug))
             } else {
-                template
-                    .cloned()
-                    .map(|template| (template, false))
-                    .unwrap_or_else(|| model_template_entry(&entry.slug))
+                template(&entry.slug).unwrap_or_else(|| model_template_entry(&entry.slug))
             };
+            // 原生缓存的 code_mode_only 会让 CLI 只发自定义 exec，Chat 转换上游拿不到
+            // exec_command / write_stdin（#3776）。只清除借来的限制，后续用户覆写仍优先。
+            // null 也供网关二次套用同名模板时识别，不能只在这里 remove。
+            if chat_completions && model["tool_mode"] == "code_mode_only" {
+                model["tool_mode"] = Value::Null;
+            }
+            // Chat Completions 协议由代理把 tool_search 转成标准 function 工具，不受 DeepSeek / Kimi
+            // 官方 Responses 不支持原生 tool_search 限制（#3809）。只恢复内置模板借来的 false，
+            // 后续用户 model_metadata 覆写与 disable_tool_search 开关仍优先。
+            if chat_completions && model["supports_search_tool"] == json!(false) {
+                model["supports_search_tool"] = json!(true);
+            }
             let metadata_window = model.get("context_window").and_then(Value::as_u64);
             let context_window = entry
                 .suffix_window
@@ -780,6 +815,9 @@ pub(crate) fn build_model_catalog_json_with_capabilities(
             if !has_model_metadata {
                 model["display_name"] = json!(entry.display_name);
                 model["description"] = json!(entry.display_name);
+                // 借用通用模板不能证明未知/第三方模型支持 Responses 原图细节（detail: "original"）；
+                // 仅精确内置元数据或用户 model_metadata 覆写才有此权威（#3878）。
+                model["supports_image_detail_original"] = json!(false);
             }
             model["context_window"] = json!(context_window);
             // 受管目录的窗口可在会话冷恢复时覆盖；固定 max 会把后续调大的值截回启动时窗口。
@@ -851,7 +889,7 @@ fn deepseek_model_template_entry(slug: &str) -> Option<(Value, bool)> {
     Some((template, true))
 }
 
-fn model_template_entry(slug: &str) -> (Value, bool) {
+pub(crate) fn model_template_entry(slug: &str) -> (Value, bool) {
     if let Some(metadata) = resolve_builtin_metadata(slug) {
         return (metadata.entry, true);
     }
@@ -1184,13 +1222,16 @@ fn family_template_entry(slug: &str) -> Option<Value> {
             target.insert(key.clone(), value.clone());
         }
     }
-    // 必须在叠加兼容层之后剥：gpt-5.6-* 的兼容层本身就带 tool_mode / use_responses_lite=true。
+    // 必须在叠加兼容层之后剥：gpt-5.6-* 的兼容层本身就带 tool_mode / use_responses_lite=true，
+    // gpt-6-astra 的兼容层带官方 Fast service_tiers，不应泄漏给回退到它做底板的第三方中转模型。
     if let Some(target) = entry.as_object_mut() {
         target.remove("tool_mode");
         target.remove("prefer_websockets");
         if target.get("use_responses_lite").and_then(Value::as_bool) == Some(true) {
             target.insert("use_responses_lite".to_string(), Value::Bool(false));
         }
+        target.insert("service_tiers".to_string(), json!([]));
+        target.insert("additional_speed_tiers".to_string(), json!([]));
     }
     Some(entry)
 }

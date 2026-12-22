@@ -7,7 +7,7 @@ repository.workspace = true
 
 [dependencies]
 # Claude Desktop 完整功能模式核心（ClaudeMom 仓库，两边共用一份）。
-claude-local = { git = "https://github.com/BigPizzaV3/ClaudeMom", rev = "5175302e6303af2ca92feb3769cf1dac41ed1f2d" }
+claude-local = { git = "https://github.com/BigPizzaV3/ClaudeMom", rev = "0bf778b5c4dc5d3b120d9400d1a324a7336bf3c3" }
 aes-gcm.workspace = true
 anyhow.workspace = true
 async-trait = "0.1"
@@ -20,6 +20,11 @@ flate2 = { version = "1.1.9", default-features = false, features = ["rust_backen
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 futures-util = "0.3"
 hmac = "0.12"
+# 手机跨网连接按需创建，不启用自动路由器端口映射。
+iroh = { version = "1.7.0", default-features = false, features = ["tls-ring"] }
+# Web 外出连接可选的盲 TLS 隧道，沿用独立设备鉴权端口。
+opentunnel = "0.7.0"
+tokio-util = { version = "0.7", features = ["codec"] }
 http.workspace = true
 httpdate.workspace = true
 fs2.workspace = true
@@ -64,14 +69,19 @@ objc2-screen-capture-kit = "0.3"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
   "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
   "Win32_Networking_WinHttp",
   "Win32_Storage_EnhancedStorage",
   "Win32_Storage_FileSystem",
   "Win32_Storage_Packaging_Appx",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
+  "Win32_System_Console",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_JobObjects",
+  "Win32_System_ProcessStatus",
   "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_UI_HiDpi",

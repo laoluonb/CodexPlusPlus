@@ -31,8 +31,9 @@ it("禁用广告后，启动仍加载工具列表且不请求广告", async () =
     refreshEnvConflicts: noOp,
     refreshProviderSyncTargets: noOp,
     refreshPendingProviderImport: noOp,
-    refreshPendingExtensionInstall: noOp,
     refreshPendingDreamSkinCommunity: noOp,
+    refreshPendingExtensionInstall: noOp,
+    refreshPendingResourceImport: noOp,
     releaseMainWindowWhenHidden: () => { events.push("release"); },
   };
   // 仅去掉 TS 泛型，让实际启动 effect 在受控异步依赖中运行。

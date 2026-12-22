@@ -51,7 +51,7 @@ The Windows installer creates Desktop and Start Menu shortcuts. On macOS, drag `
 
 ## Community and Support
 
-Join <a href="https://qm.qq.com/q/5h3pxpxg7S">Codex++ community group 4 (QQ group: 1127858981)</a> to report issues, share feedback, or suggest features.
+Join <a href="https://qm.qq.com/q/FFDPFRneA">Codex++ QQ group 5 (1140387985)</a> to report issues, share feedback, or suggest features. Groups 1–4 are full.
 
 Community discussions: <https://github.com/laoluonb/CodexPlusPlus/discussions>
 
@@ -266,6 +266,34 @@ When a new version is found, Codex++ downloads the installer in the background a
 
 ## FAQ
 
+**Where can I see remaining usage and organize local sessions?**
+
+Enable either option under **Interface and everyday actions** in Codex++. View the current ChatGPT account’s 5-hour and weekly limits in the sidebar, below the composer or in the toolbar. Choose a refresh interval or click to refresh. Compact mode and low-usage warnings are optional. Project groups index up to 1,000 recent local sessions by project ID or working directory. Search, reorder, or star projects without editing folders or native trust settings. Preferences stay on this device and are saved per recognized account. Both features start off.
+
+**How do I share a model group or choose a CLI by role?**
+
+Edit the source model group under **Local service → Routing** and choose the receiving agents. Each agent keeps its private groups and provider permissions. Changes to the source apply to all recipients. Under **Agent collaboration**, choose an enabled CLI for each role. Explicit choices take precedence. Tasks routed by role require approval.
+
+**Can I reduce screenshot traffic?**
+
+For HTTP Responses, optional history compression applies to older tool screenshots above the size thresholds. User images and the two most recent image batches are preserved. Enable Zstd separately on compatible upstreams. These options do not change native official direct connections. The optional Windows [image routing extension](assets/extensions/native-image-route/README.md) starts off. API mode requires confirmation before sending prompts and reference images to a third party.
+
+**How do Claude Desktop attachments work in full mode?**
+
+Chat accepts images, PDFs and text. The local service keeps attachments in memory for up to two hours of inactivity. Restarting it clears the files. Sending a message forwards the content to the selected model, which must support that format. Local Cowork uploads and remote VM file transfer are separate, and the latter remains unverified.
+
+**How can I use ChatGPT sign-in with a third-party API?**
+
+In **Codex → Connection & providers**, choose **Direct**, then add or select an API provider and click **Use**. Below the list, choose your ChatGPT account under **Codex sign-in identity**, click **Apply**, and restart when prompted. Use **Add provider** to sign in if needed. The selector is hidden when the official account itself is the active direct provider. Switch to the API provider first. Never paste a ChatGPT sign-in token into a third-party API key field.
+
+**Where is DeepSeek Harness on Ubuntu?**
+
+Look under **Local service → Service & Agents → More agents (experimental)** or **Connected**. The manager needs to find the `dsh` executable or your initialized DSH configuration. Check `command -v dsh`. If you use `DSH_HOME`, ensure it is available to the desktop process, not only your interactive shell. Restart the manager after changing the environment.
+
+**How do I check whether protocol conversion forwarded terminal tools?**
+
+Temporarily enable **Body capture** under **Usage → Requests**. Reproduce with a non-sensitive test chat. Expand the request and compare tool counts and terminal tool names on the **Inbound request** and **Outbound request** tabs. A declaration such as `exec_command` or `shell_command` does not mean the model invoked it. A truncated capture cannot establish that a tool is missing. Disable capture afterward. Existing bodies stay in memory until logs are cleared or the process exits. Do not share raw bodies, tokens, or conversation text.
+
 ### Is it safe to install other people's extensions?
 
 Featured and official extensions are reviewed by Codex++ and install the exact reviewed commit. Community extensions are not reviewed and authors can add any code in a new version: before install you see every capability they declare (background processes, hooks, gateway middleware, model tools, routes, page scripts), and installs start disabled. Only install extensions from authors you trust.
@@ -282,6 +310,16 @@ In Aggregate mode, click **Test** in the provider row's **⋯** menu: it sends a
 
 In Aggregate mode agents keep pointing at the local service, which only runs while Codex++ is open; reopening Codex++ restores them. To fall back to direct connections on exit, turn on **Restore direct connections when Codex++ exits** under **Local service → Service & Agents**.
 
+### Can I use Codex++ with enhancements turned off?
+
+Yes. Turning off the **Enable built-in extensions** master switch and keeping only providers + launch management is a supported, long-term setup.
+
+- **Still works**: providers and the model catalog (written to `model_catalog_json` in `config.toml`, which official Codex reads at startup), protocol conversion and the local service, ChatGPT login plus third-party models, MCP & Skills, usage tracking, multi-instance and launch management. If a provider needs the local proxy, Codex++ still starts it, but nothing is injected into the Codex window.
+- **What you lose**: the in-Codex UI add-ons, such as hot-refreshing and provider grouping in the model picker, hover-to-delete for threads, Markdown export, automatic retry on capacity errors, the Codex++ settings page and extensions inside Codex, and the agent pet. With enhancements off, restart Codex once after adding or removing models in Codex++ so the model list updates.
+- **Opening official Codex yourself** from the Start menu or Dock also works: in aggregate mode Codex++ only needs to be running (the local service must be listening); direct providers that do not need the local proxy keep working even after you quit Codex++.
+
+If Codex feels slow with enhancements on, first turn off the heaviest page add-ons (the Dream Skin theme, built-in extensions such as the agent pet, and your own user scripts) and check again.
+
 ### Does it support Intel Macs?
 
 Yes. The `macos-universal.dmg` package runs on both Intel and Apple Silicon Macs.
@@ -296,6 +334,7 @@ Restart the client after connecting. Fully quit Claude Desktop before connecting
 cd apps/codex-plus-manager
 npm ci
 npm run check
+npm test
 npm run vite:build
 
 cd ../..

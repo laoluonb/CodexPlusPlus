@@ -663,9 +663,7 @@ pub fn prepare_thread_provider(
     }
 
     let _guard = try_acquire_provider_sync_lifecycle_guard(Some(home))?;
-    if let Some(path) = blocking_recovery_journal(home, Some(thread_id)) {
-        anyhow::bail!("Provider sync recovery is pending: {}。请在 Codex++ 管理器的会话维护中点击「恢复未完成修复」，完成后重试当前会话。", path.display());
-    }
+    resolve_or_block_recovery_journals_for_thread_prepare(home, thread_id)?;
     let config_path = home.join("config.toml");
     let snapshot = resolve_provider_sync_target_snapshot(&config_path, Some(target_provider))
         .map_err(anyhow::Error::msg)?;
@@ -1446,12 +1444,12 @@ where
             let mut writer = HashingWriter::new(std::io::sink());
             // 规划之后才被独占打开的 rollout（Windows 共享冲突）与重写阶段一样跳过，
             // 不能让一个被锁的文件把整次同步打成失败。
-            let before = match stream_rewrite_rollout_session_meta_providers(
+            let (before, before_bytes) = match stream_rewrite_rollout_session_meta_providers_with_len(
                 &plan.path,
                 &target_provider,
                 &mut writer,
             ) {
-                Ok(before) => before,
+                Ok(summary) => summary,
                 Err(error) if is_locked_io_error(&error) => {
                     scanned_skipped_rollout_files.push(plan.path.clone());
                     continue;
@@ -1464,6 +1462,8 @@ where
                     recovery_path: None,
                     before_sha256: before,
                     after_sha256: writer.sha256_hex(),
+                    before_bytes: Some(before_bytes),
+                    after_bytes: Some(writer.bytes_written()),
                     original_meta_lines: plan.original_session_meta_lines.clone(),
                     original_mtime: plan.original_mtime,
                     applied: None,
@@ -3634,6 +3634,212 @@ pub fn snapshot_thread_sidebar_references(
     }))
 }
 
+// The checked core discovery probes all SQLite files, but returns only session DBs.
+// Catalog-only DBs in the same roots must also participate in the host veto.
+pub(crate) fn retention_sidebar_paths(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    use crate::retention_state::checked_entry;
+    let mut roots = vec![home.to_path_buf()];
+    if let Some(value) = std::env::var_os("CODEX_SQLITE_HOME") {
+        let value = value.to_str().ok_or_else(|| anyhow::anyhow!("invalid CODEX_SQLITE_HOME"))?.trim();
+        if !value.is_empty() {
+            roots.push(PathBuf::from(value));
+        }
+    }
+    let config = home.join("config.toml");
+    if checked_entry(&config, false)?.is_some() {
+        let text = fs::read_to_string(config)?;
+        let config: toml::Value = text.trim_start_matches('\u{feff}').parse()?;
+        if let Some(value) = config.get("sqlite_home") {
+            roots.push(PathBuf::from(value.as_str().ok_or_else(|| anyhow::anyhow!("invalid sqlite_home"))?));
+        }
+    }
+    let mut paths = std::collections::BTreeSet::new();
+    for root in roots {
+        for dir in [root.clone(), root.join("sqlite")] {
+            if checked_entry(&dir, true)?.is_none() {
+                anyhow::ensure!(dir != root, "SQLite root disappeared");
+                continue;
+            }
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+                    ["db", "sqlite", "sqlite3"].iter().any(|known| ext.eq_ignore_ascii_case(known))
+                }) {
+                    anyhow::ensure!(checked_entry(&path, false)?.is_some(), "SQLite database disappeared");
+                    for sidecar in codex_plus_core::codex_sqlite::codex_sqlite_sidecar_paths(&path) {
+                        checked_entry(&sidecar, false)?;
+                    }
+                    paths.insert(fs::canonicalize(path)?);
+                }
+            }
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+fn verified_sidebar_host(db: &Connection, host_id: &str) -> anyhow::Result<bool> {
+    let columns = table_columns(db, "local_thread_catalog_hosts")?;
+    if host_id.trim().is_empty() || !columns.contains("host_id") {
+        return Ok(false);
+    }
+    let scope = if columns.contains("host_kind") {
+        " AND lower(host_kind) = 'local'"
+    } else if host_id == "local" {
+        ""
+    } else {
+        return Ok(false);
+    };
+    let count: bool = db.query_row(
+        &format!("SELECT count(*) = 1 AND sum(CASE WHEN 1 = 1{scope} THEN 1 ELSE 0 END) = 1
+                  FROM local_thread_catalog_hosts WHERE host_id = ?1"),
+        [host_id],
+        |row| row.get(0),
+    )?;
+    Ok(count)
+}
+
+fn retention_catalog_rows(
+    db: &Connection,
+    table: &str,
+    thread_id: &str,
+) -> anyhow::Result<Vec<Value>> {
+    let columns = table_columns(db, table)?;
+    if columns.is_empty() {
+        return Ok(Vec::new());
+    }
+    anyhow::ensure!(columns.contains("thread_id"), "unverified sidebar schema");
+    let rows = crate::storage::select_retention_dicts(
+        db,
+        &format!("SELECT * FROM {table} WHERE thread_id IN (?1, ?2)"),
+        &[&thread_id, &format!("local:{thread_id}")],
+    )?;
+    for row in &rows {
+        let Some(host_id) = row["host_id"].as_str() else {
+            anyhow::bail!("sidebar_host_unverified");
+        };
+        anyhow::ensure!(
+            row["thread_id"].as_str() == Some(thread_id) && verified_sidebar_host(db, host_id)?,
+            "sidebar_host_unverified"
+        );
+    }
+    Ok(rows)
+}
+
+pub(crate) fn snapshot_local_retention_sidebar(
+    home: &Path,
+    paths: &[PathBuf],
+    thread_id: &str,
+) -> anyhow::Result<Value> {
+    let path = home.join(".codex-global-state.json");
+    if crate::retention_state::checked_entry(&path, false)?.is_some() {
+        let state: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let root = state.as_object().ok_or_else(|| anyhow::anyhow!("invalid global sidebar state"))?;
+        let check_key = |key: &str| {
+            let decoded = key.replace("%3A", ":").replace("%3a", ":");
+            anyhow::ensure!(
+                !decoded.strip_suffix(thread_id).is_some_and(|prefix| prefix.ends_with(':'))
+                    || thread_key_matches(key, thread_id) || sidebar_atom_key_matches(key, thread_id),
+                "sidebar_host_unverified"
+            );
+            Ok(())
+        };
+        if let Some(ids) = root.get("projectless-thread-ids") {
+            for id in ids.as_array().ok_or_else(|| anyhow::anyhow!("invalid projectless thread list"))? {
+                check_key(id.as_str().ok_or_else(|| anyhow::anyhow!("invalid projectless thread ID"))?)?;
+            }
+        }
+        for name in ["thread-projectless-output-directories", "thread-workspace-root-hints",
+            "thread-writable-roots", "electron-persisted-atom-state"] {
+            if let Some(value) = root.get(name) {
+                for key in value.as_object().ok_or_else(|| anyhow::anyhow!("invalid global sidebar map"))?.keys() {
+                    check_key(key)?;
+                }
+            }
+        }
+    }
+    let mut catalog = Vec::new();
+    for path in paths {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        for table in SIDEBAR_CATALOG_TABLES {
+            let rows = retention_catalog_rows(&db, table, thread_id)?;
+            if !rows.is_empty() {
+                catalog.push(json!({"db_path": path, "table": table, "rows": rows}));
+            }
+        }
+    }
+    let global = snapshot_thread_from_global_state(home, thread_id)?;
+    if let Some(ids) = global["projectless-thread-ids"].as_array() {
+        anyhow::ensure!(
+            ids.iter().map(|id| id.as_str().unwrap()).collect::<HashSet<_>>().len() == ids.len(),
+            "duplicate sidebar references cannot be restored exactly"
+        );
+    }
+    Ok(json!({"thread_id": thread_id, "local_only": true,
+        "global_state": global, "catalog": catalog}))
+}
+
+pub(crate) fn remove_local_retention_sidebar(
+    home: &Path,
+    paths: &[PathBuf],
+    thread_id: &str,
+    expected: &Value,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        &snapshot_local_retention_sidebar(home, paths, thread_id)? == expected,
+        "sidebar changed before retention cleanup"
+    );
+    for path in paths {
+        let entries = expected["catalog"].as_array().unwrap().iter().filter(|entry| {
+            entry["db_path"].as_str().is_some_and(|p| Path::new(p) == path)
+        }).collect::<Vec<_>>();
+        if entries.is_empty() {
+            continue;
+        }
+        let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let before: usize = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        let mut removed = 0;
+        for entry in entries {
+            let table = entry["table"].as_str().unwrap();
+            let rows = retention_catalog_rows(&tx, table, thread_id)?;
+            anyhow::ensure!(entry["rows"] == json!(rows), "sidebar catalog changed before cleanup");
+            let mut hosts = std::collections::BTreeMap::new();
+            for row in &rows {
+                *hosts.entry(row["host_id"].as_str().unwrap()).or_insert(0) += 1;
+            }
+            for (host, count) in hosts {
+                let affected = tx.execute(
+                    &format!("DELETE FROM {table} WHERE thread_id = ?1 AND host_id = ?2"),
+                    [thread_id, host],
+                )?;
+                anyhow::ensure!(affected == count, "sidebar catalog delete conflict");
+                removed += affected;
+            }
+        }
+        let after: usize = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        anyhow::ensure!(after - before == removed, "unexpected sidebar catalog delete side effects");
+        let metadata_columns = table_columns(&tx, "local_thread_catalog_metadata")?;
+        update_local_catalog_metadata(&tx, &metadata_columns, removed)?;
+        tx.commit()?;
+    }
+    remove_thread_from_global_state(home, thread_id)?;
+    crate::retention_state::checked_entry(&thread_tombstone_path(home), false)?;
+    record_thread_tombstone(home, thread_id)?;
+    Ok(())
+}
+
+fn snapshot_catalog_paths(home: &Path, snapshot: &Value) -> anyhow::Result<HashSet<PathBuf>> {
+    if snapshot["local_only"] == true {
+        codex_plus_core::codex_sqlite::checked_session_db_paths_from_home(home)?;
+        Ok(retention_sidebar_paths(home)?.into_iter().collect())
+    } else {
+        sidebar_catalog_db_paths(home)
+    }
+}
+
 /// Restore a previously captured sidebar snapshot. Existing values are kept so
 /// an undo cannot overwrite changes made after deletion.
 pub fn restore_thread_sidebar_references(
@@ -3671,7 +3877,7 @@ pub fn validate_thread_sidebar_snapshot(codex_home: &Path, snapshot: &Value) -> 
         let entries = catalog
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("sidebar snapshot catalog must be an array"))?;
-        let allowed_paths = sidebar_catalog_db_paths(codex_home)?;
+        let allowed_paths = snapshot_catalog_paths(codex_home, snapshot)?;
         for entry in entries {
             let table = entry
                 .get("table")
@@ -3693,6 +3899,11 @@ pub fn validate_thread_sidebar_snapshot(codex_home: &Path, snapshot: &Value) -> 
                 .get("rows")
                 .and_then(Value::as_array)
                 .ok_or_else(|| anyhow::anyhow!("sidebar catalog entry rows must be an array"))?;
+            let strict_db = if snapshot["local_only"] == true {
+                Some(Connection::open_with_flags(&canonical, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?)
+            } else {
+                None
+            };
             for row in rows {
                 let row_id = row
                     .get("thread_id")
@@ -3700,6 +3911,15 @@ pub fn validate_thread_sidebar_snapshot(codex_home: &Path, snapshot: &Value) -> 
                     .ok_or_else(|| anyhow::anyhow!("sidebar catalog row is missing thread_id"))?;
                 if row_id != thread_id {
                     anyhow::bail!("sidebar catalog row thread_id does not match snapshot");
+                }
+                if let Some(db) = &strict_db {
+                    let host = row["host_id"].as_str().ok_or_else(|| anyhow::anyhow!("sidebar_host_unverified"))?;
+                    let columns = table_columns(db, table)?;
+                    anyhow::ensure!(
+                        columns.contains("host_id") && columns.contains("thread_id") && verified_sidebar_host(db, host)?
+                            && row.as_object().is_some_and(|row| row.keys().all(|key| columns.contains(key))),
+                        "sidebar restore scope is no longer verified"
+                    );
                 }
             }
         }
@@ -3894,7 +4114,7 @@ fn restore_thread_to_catalog_dbs(
     let Some(entries) = snapshot.get("catalog").and_then(Value::as_array) else {
         return Ok(0);
     };
-    let allowed_paths = sidebar_catalog_db_paths(codex_home)?;
+    let allowed_paths = snapshot_catalog_paths(codex_home, snapshot)?;
     let mut restored_total = 0usize;
     for entry in entries {
         let path = PathBuf::from(entry["db_path"].as_str().unwrap_or_default());
@@ -3918,7 +4138,13 @@ fn restore_thread_to_catalog_dbs(
         let mut restored = 0usize;
         for row in rows {
             if let Some(row) = row.as_object() {
-                restored += insert_row_ignore(&tx, table, row)?;
+                if snapshot["local_only"] == true {
+                    let host = row.get("host_id").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("sidebar_host_unverified"))?;
+                    anyhow::ensure!(verified_sidebar_host(&tx, host)?, "sidebar_host_unverified");
+                }
+                let inserted = insert_row_ignore(&tx, table, row)?;
+                anyhow::ensure!(snapshot["local_only"] != true || inserted == 1, "sidebar restore conflict");
+                restored += inserted;
             }
         }
         if restored > 0 {
@@ -4729,6 +4955,7 @@ const BULK_SESSION_SOURCE_CHANGED_ERROR: &str =
 struct HashingWriter<W> {
     inner: W,
     hasher: Sha256,
+    bytes_written: u64,
 }
 
 impl<W> HashingWriter<W> {
@@ -4736,11 +4963,16 @@ impl<W> HashingWriter<W> {
         Self {
             inner,
             hasher: Sha256::new(),
+            bytes_written: 0,
         }
     }
 
     fn sha256_hex(&self) -> String {
         format!("{:x}", self.hasher.clone().finalize())
+    }
+
+    fn bytes_written(&self) -> u64 {
+        self.bytes_written
     }
 }
 
@@ -4748,6 +4980,7 @@ impl<W: Write> Write for HashingWriter<W> {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         let written = self.inner.write(buffer)?;
         self.hasher.update(&buffer[..written]);
+        self.bytes_written += written as u64;
         Ok(written)
     }
 
@@ -4879,16 +5112,27 @@ fn stream_rewrite_rollout_session_meta_providers<W: Write>(
     target_provider: &str,
     writer: &mut W,
 ) -> std::io::Result<String> {
+    stream_rewrite_rollout_session_meta_providers_with_len(path, target_provider, writer)
+        .map(|(sha256, _)| sha256)
+}
+
+fn stream_rewrite_rollout_session_meta_providers_with_len<W: Write>(
+    path: &Path,
+    target_provider: &str,
+    writer: &mut W,
+) -> std::io::Result<(String, u64)> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
     let mut line = String::new();
     let mut hasher = Sha256::new();
+    let mut total_bytes = 0u64;
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
             break;
         }
         hasher.update(line.as_bytes());
+        total_bytes += line.len() as u64;
         let (record_line, line_ending) = split_line_ending(&line);
         let mut rewritten = false;
         if !record_line.trim().is_empty()
@@ -4906,7 +5150,7 @@ fn stream_rewrite_rollout_session_meta_providers<W: Write>(
             writer.write_all(line.as_bytes())?;
         }
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok((format!("{:x}", hasher.finalize()), total_bytes))
 }
 
 fn restore_bulk_session_rewrites(changes: &[AppliedBulkSessionRewrite]) -> anyhow::Result<()> {
@@ -4956,58 +5200,520 @@ fn restore_bulk_session_rewrite(change: &AppliedBulkSessionRewrite) -> anyhow::R
     Ok(())
 }
 
-pub(crate) fn restore_recovery_rollout(
-    change: &crate::sync_journal::JournalRollout,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RolloutRecoveryAction {
+    /// 整文件精确等于同步前 P，无需改写。
+    ExactBefore { current_sha256: String },
+    /// 历史前缀精确等于同步前 P，后缀 E 为可证明的纯追加；保留原文件不改写。
+    BeforeWithAppend {
+        current_sha256: String,
+        prefix_bytes: u64,
+    },
+    /// 整文件精确等于同步后 Q，需恢复为 P 并还原原 mtime。
+    ExactAfter {
+        current_sha256: String,
+        prefix_bytes: u64,
+    },
+    /// 历史前缀精确等于同步后 Q，后缀 E 为可证明的纯追加；仅还原历史前缀元数据，逐字节保留 E。
+    AfterWithAppend {
+        current_sha256: String,
+        prefix_bytes: u64,
+    },
+}
+
+fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+        let hi = (chunk[0] as char).to_digit(16)? as u8;
+        let lo = (chunk[1] as char).to_digit(16)? as u8;
+        out[idx] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn is_valid_session_meta_line(record_line: &str) -> bool {
+    !record_line.trim().is_empty()
+        && serde_json::from_str::<Value>(record_line)
+            .ok()
+            .is_some_and(|record| {
+                record.get("type").and_then(Value::as_str) == Some("session_meta")
+                    && record.get("payload").and_then(Value::as_object).is_some()
+            })
+}
+
+fn parse_valid_session_meta_with_id(line: &str) -> anyhow::Result<(Value, String)> {
+    let value: Value =
+        serde_json::from_str(line).map_err(|_| anyhow::anyhow!("原始会话元数据不是有效 JSON"))?;
+    let id = (value.get("type").and_then(Value::as_str) == Some("session_meta"))
+        .then(|| {
+            value
+                .get("payload")
+                .and_then(Value::as_object)
+                .and_then(|payload| payload.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+        .flatten()
+        .ok_or_else(|| anyhow::anyhow!("原始会话元数据缺少有效的 session_meta 或会话身份 id"))?;
+    Ok((value, id))
+}
+
+fn validate_original_meta_lines(original_meta_lines: &[String]) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !original_meta_lines.is_empty(),
+        "同步记录缺少原始会话元数据，无法验证安全恢复"
+    );
+    let mut thread_id: Option<String> = None;
+    for line in original_meta_lines {
+        let (_, id) = parse_valid_session_meta_with_id(line)?;
+        match &thread_id {
+            Some(existing) if existing != &id => {
+                anyhow::bail!("同步记录中的原始会话元数据包含多个冲突会话身份")
+            }
+            None => thread_id = Some(id),
+            Some(_) => {}
+        }
+    }
+    Ok(thread_id.unwrap())
+}
+
+fn verify_session_meta_pair_matches_except_provider(
+    original_line: &str,
+    current_line: &str,
 ) -> anyhow::Result<()> {
+    let (mut original, original_id) = parse_valid_session_meta_with_id(original_line)?;
+    let (mut current, current_id) = parse_valid_session_meta_with_id(current_line)?;
+    anyhow::ensure!(
+        original_id == current_id,
+        "会话身份不符：当前为 {current_id}，同步记录为 {original_id}"
+    );
+    if let Some(payload) = original.get_mut("payload").and_then(Value::as_object_mut) {
+        payload.remove("model_provider");
+    }
+    if let Some(payload) = current.get_mut("payload").and_then(Value::as_object_mut) {
+        payload.remove("model_provider");
+    }
+    anyhow::ensure!(
+        original == current,
+        "会话元数据除 model_provider 外存在额外差异，已保留原文件"
+    );
+    Ok(())
+}
+
+fn validate_appended_rollout_line(raw_line: &[u8]) -> anyhow::Result<()> {
+    let text = std::str::from_utf8(raw_line)
+        .map_err(|_| anyhow::anyhow!("会话文件在同步前缀之后包含无效 UTF-8 字节，已保留原文件"))?;
+    let (record_line, _) = split_line_ending(text);
+    anyhow::ensure!(
+        !record_line.trim().is_empty(),
+        "会话文件在同步前缀之后存在空白或异常行，已保留原文件"
+    );
+    let record: Value = serde_json::from_str(record_line).map_err(|_| {
+        anyhow::anyhow!("会话文件在同步前缀之后存在不完整或非法的 JSONL 内容，已保留原文件")
+    })?;
+    let Some(object) = record.as_object() else {
+        anyhow::bail!("会话文件在同步前缀之后存在非对象 JSONL 记录，已保留原文件");
+    };
+    if object.get("type").and_then(Value::as_str) == Some("session_meta") {
+        anyhow::bail!("会话文件在同步后追加了新的 session_meta 元数据，存在冲突，已保留原文件");
+    }
+    Ok(())
+}
+
+fn analyze_recovery_rollout_stream<R: BufRead>(
+    mut reader: R,
+    change: &crate::sync_journal::JournalRollout,
+) -> anyhow::Result<RolloutRecoveryAction> {
+    let before_digest = decode_sha256_hex(&change.before_sha256);
+    let after_digest = decode_sha256_hex(&change.after_sha256);
+    let expected_meta_count = change.original_meta_lines.len();
+    let original_meta_validation = validate_original_meta_lines(&change.original_meta_lines);
+
+    let mut raw_hasher = Sha256::new();
+    let mut raw_bytes = 0u64;
+    let mut restored_hasher = Sha256::new();
+    let mut restored_bytes = 0u64;
+    let mut restored_valid = expected_meta_count > 0;
+    let mut seen_meta_count = 0usize;
+    let mut before_meta_exact = true;
+    let mut after_meta_error: Option<String> = None;
+
+    enum PrefixMatch {
+        Before {
+            prefix_bytes: u64,
+            ends_with_newline: bool,
+        },
+        After {
+            prefix_bytes: u64,
+            ends_with_newline: bool,
+        },
+    }
+
+    let mut matched_prefix: Option<PrefixMatch> = None;
+    let mut has_append_bytes = false;
+    let mut append_valid_objects = 0usize;
+    let mut line_buf = Vec::new();
+
+    loop {
+        line_buf.clear();
+        let read = reader.read_until(b'\n', &mut line_buf)?;
+        if read == 0 {
+            break;
+        }
+        raw_hasher.update(&line_buf);
+        raw_bytes = raw_bytes
+            .checked_add(read as u64)
+            .ok_or_else(|| anyhow::anyhow!("rollout size overflow"))?;
+
+        if let Some(prefix) = &matched_prefix {
+            let ends_with_newline = match prefix {
+                PrefixMatch::Before {
+                    ends_with_newline, ..
+                }
+                | PrefixMatch::After {
+                    ends_with_newline, ..
+                } => *ends_with_newline,
+            };
+            anyhow::ensure!(
+                ends_with_newline,
+                "会话文件历史前缀未在完整行边界结束，已保留原文件"
+            );
+            has_append_bytes = true;
+            validate_appended_rollout_line(&line_buf)?;
+            append_valid_objects += 1;
+            continue;
+        }
+
+        let ends_with_newline = line_buf.ends_with(b"\n");
+        let mut is_meta = false;
+        if let Ok(text) = std::str::from_utf8(&line_buf) {
+            let (record_line, line_ending) = split_line_ending(text);
+            if is_valid_session_meta_line(record_line) {
+                is_meta = true;
+                if seen_meta_count < expected_meta_count {
+                    let original_line = &change.original_meta_lines[seen_meta_count];
+                    if record_line != original_line {
+                        before_meta_exact = false;
+                    }
+                    if after_meta_error.is_none()
+                        && let Err(error) = verify_session_meta_pair_matches_except_provider(
+                            original_line,
+                            record_line,
+                        )
+                    {
+                        after_meta_error = Some(error.to_string());
+                    }
+                    restored_hasher.update(original_line.as_bytes());
+                    restored_hasher.update(line_ending.as_bytes());
+                    restored_bytes = restored_bytes
+                        .checked_add((original_line.len() + line_ending.len()) as u64)
+                        .ok_or_else(|| anyhow::anyhow!("rollout size overflow"))?;
+                } else {
+                    restored_valid = false;
+                    before_meta_exact = false;
+                }
+                seen_meta_count += 1;
+            }
+        }
+        if !is_meta && restored_valid {
+            restored_hasher.update(&line_buf);
+            restored_bytes = restored_bytes
+                .checked_add(read as u64)
+                .ok_or_else(|| anyhow::anyhow!("rollout size overflow"))?;
+        }
+
+        let can_match_before = before_digest.is_some()
+            && change
+                .before_bytes
+                .is_none_or(|expected| expected == raw_bytes);
+        let can_match_after = after_digest.is_some()
+            && change
+                .after_bytes
+                .is_none_or(|expected| expected == raw_bytes);
+
+        if can_match_before || can_match_after {
+            let current_digest: [u8; 32] = raw_hasher.clone().finalize().into();
+            if can_match_before && before_digest == Some(current_digest) {
+                matched_prefix = Some(PrefixMatch::Before {
+                    prefix_bytes: raw_bytes,
+                    ends_with_newline,
+                });
+                continue;
+            }
+            if can_match_after && after_digest == Some(current_digest) {
+                if !restored_valid || seen_meta_count != expected_meta_count {
+                    anyhow::bail!("会话元数据行数与同步记录不符，已保留原文件");
+                }
+                if let Some(error) = &after_meta_error {
+                    anyhow::bail!("{error}");
+                }
+                if let Err(error) = &original_meta_validation {
+                    anyhow::bail!("{error}");
+                }
+                let restored_digest: [u8; 32] = restored_hasher.clone().finalize().into();
+                if before_digest != Some(restored_digest)
+                    || change
+                        .before_bytes
+                        .is_some_and(|expected| expected != restored_bytes)
+                {
+                    anyhow::bail!("rollout rollback hash mismatch");
+                }
+                matched_prefix = Some(PrefixMatch::After {
+                    prefix_bytes: raw_bytes,
+                    ends_with_newline,
+                });
+            }
+        }
+    }
+
+    let current_sha256 = format!("{:x}", raw_hasher.finalize());
+    match matched_prefix {
+        Some(PrefixMatch::Before { prefix_bytes, .. }) => {
+            if !has_append_bytes {
+                Ok(RolloutRecoveryAction::ExactBefore { current_sha256 })
+            } else {
+                original_meta_validation?;
+                anyhow::ensure!(
+                    seen_meta_count == expected_meta_count && before_meta_exact,
+                    "会话历史元数据与同步记录不符，已保留原文件"
+                );
+                anyhow::ensure!(
+                    append_valid_objects > 0,
+                    "会话文件追加区缺少有效事件记录，已保留原文件"
+                );
+                Ok(RolloutRecoveryAction::BeforeWithAppend {
+                    current_sha256,
+                    prefix_bytes,
+                })
+            }
+        }
+        Some(PrefixMatch::After { prefix_bytes, .. }) => {
+            if !has_append_bytes {
+                Ok(RolloutRecoveryAction::ExactAfter {
+                    current_sha256,
+                    prefix_bytes,
+                })
+            } else {
+                anyhow::ensure!(
+                    append_valid_objects > 0,
+                    "会话文件追加区缺少有效事件记录，已保留原文件"
+                );
+                Ok(RolloutRecoveryAction::AfterWithAppend {
+                    current_sha256,
+                    prefix_bytes,
+                })
+            }
+        }
+        None => {
+            if let Some(error) = after_meta_error {
+                anyhow::bail!("会话历史内容与同步记录不符（{error}），已保留原文件");
+            }
+            anyhow::bail!("会话历史内容与同步记录不符（可能已被修改或截断），已保留原文件")
+        }
+    }
+}
+
+fn inspect_recovery_rollout_inner(
+    change: &crate::sync_journal::JournalRollout,
+) -> anyhow::Result<(PathBuf, bool, RolloutRecoveryAction, Option<SystemTime>)> {
     let path = change.recovery_path.as_deref().unwrap_or(&change.path);
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            anyhow::anyhow!("会话文件缺失，请找回 {} 或对应的 .jsonl.zst 后重试", change.path.display())
+            anyhow::anyhow!(
+                "会话文件缺失，请找回 {} 或对应的 .jsonl.zst 后重试",
+                change.path.display()
+            )
         } else {
             error.into()
         }
     })?;
     anyhow::ensure!(metadata.is_file(), "journal rollout is not a regular file");
-    if path.extension().is_some_and(|extension| extension == "zst") {
-        let decoded_hash = || sha256_reader(zstd::stream::read::Decoder::new(File::open(path)?)?);
-        let current = decoded_hash()?;
-        if current == change.before_sha256 {
-            return Ok(());
-        }
-        anyhow::ensure!(current == change.after_sha256, "压缩会话内容与同步记录不符，保留原文件");
-        codex_plus_core::settings::atomic_write_with(path, |file| {
-            let reader = zstd::stream::read::Decoder::new(File::open(path)?)?;
+    let current_mtime = metadata.modified().ok();
+    let is_zst = path.extension().is_some_and(|extension| extension == "zst");
+    let action = if is_zst {
+        let reader = zstd::stream::read::Decoder::new(File::open(path)?)?;
+        analyze_recovery_rollout_stream(BufReader::new(reader), change)?
+    } else {
+        analyze_recovery_rollout_stream(BufReader::new(File::open(path)?), change)?
+    };
+    Ok((path.to_path_buf(), is_zst, action, current_mtime))
+}
+
+pub(crate) fn inspect_recovery_rollout(
+    change: &crate::sync_journal::JournalRollout,
+) -> anyhow::Result<()> {
+    inspect_recovery_rollout_inner(change).map(|_| ())
+}
+
+pub(crate) fn restore_recovery_rollout(
+    change: &crate::sync_journal::JournalRollout,
+) -> anyhow::Result<()> {
+    restore_recovery_rollout_with_hook(change, || Ok(()))
+}
+
+fn restore_recovery_rollout_with_hook<F>(
+    change: &crate::sync_journal::JournalRollout,
+    mut before_commit_check: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let (path, is_zst, action, current_mtime) = inspect_recovery_rollout_inner(change)?;
+    let (expected_current_sha256, prefix_bytes, restore_original_mtime) = match action {
+        RolloutRecoveryAction::ExactBefore { .. }
+        | RolloutRecoveryAction::BeforeWithAppend { .. } => return Ok(()),
+        RolloutRecoveryAction::ExactAfter {
+            current_sha256,
+            prefix_bytes,
+        } => (current_sha256, prefix_bytes, true),
+        RolloutRecoveryAction::AfterWithAppend {
+            current_sha256,
+            prefix_bytes,
+        } => (current_sha256, prefix_bytes, false),
+    };
+
+    if is_zst {
+        let decoded_hash =
+            || sha256_reader(zstd::stream::read::Decoder::new(File::open(&path)?)?);
+        codex_plus_core::settings::atomic_write_with(&path, |file| {
+            let reader = zstd::stream::read::Decoder::new(File::open(&path)?)?;
             let mut encoder = zstd::stream::write::Encoder::new(file, 0)?;
-            let mut writer = HashingWriter::new(&mut encoder);
-            let source = stream_restore_rollout_session_meta_lines(
-                BufReader::new(reader), &change.original_meta_lines, &mut writer,
+            let source = stream_restore_rollout_prefix_and_copy_suffix(
+                BufReader::new(reader),
+                prefix_bytes,
+                &change.original_meta_lines,
+                &change.before_sha256,
+                change.before_bytes,
+                &mut encoder,
             )?;
-            if writer.sha256_hex() != change.before_sha256 {
-                return Err(std::io::Error::other("rollout rollback hash mismatch"));
-            }
             encoder.finish()?;
-            if source != current || decoded_hash()? != current
-                || change.path.try_exists()? || !fs::symlink_metadata(path)?.is_file()
+            before_commit_check()?;
+            if source != expected_current_sha256
+                || decoded_hash()? != expected_current_sha256
+                || change.path.try_exists()?
+                || !fs::symlink_metadata(&path)?.is_file()
             {
                 return Err(std::io::Error::other(BULK_SESSION_SOURCE_CHANGED_ERROR));
             }
             Ok(())
         })?;
-        restore_file_mtime(path, change.original_mtime);
-        return Ok(());
+    } else {
+        codex_plus_core::settings::atomic_write_with(&path, |file| {
+            let mut writer = BufWriter::new(file);
+            let source = stream_restore_rollout_prefix_and_copy_suffix(
+                BufReader::new(File::open(&path)?),
+                prefix_bytes,
+                &change.original_meta_lines,
+                &change.before_sha256,
+                change.before_bytes,
+                &mut writer,
+            )?;
+            writer.flush()?;
+            before_commit_check()?;
+            if source != expected_current_sha256
+                || sha256_file(&path)? != expected_current_sha256
+                || !fs::symlink_metadata(&path)?.is_file()
+            {
+                return Err(std::io::Error::other(BULK_SESSION_SOURCE_CHANGED_ERROR));
+            }
+            Ok(())
+        })?;
     }
-    if sha256_file(path)? == change.before_sha256 {
-        return Ok(());
+
+    if restore_original_mtime {
+        restore_file_mtime(&path, change.original_mtime);
+    } else {
+        restore_file_mtime(&path, current_mtime);
     }
-    restore_bulk_session_rewrite(&AppliedBulkSessionRewrite {
-        plan: BulkSessionRewritePlan {
-            path: path.to_owned(),
-            original_sha256: change.before_sha256.clone(),
-            original_mtime: change.original_mtime,
-            original_session_meta_lines: change.original_meta_lines.clone(),
-        },
-        rewritten_sha256: change.after_sha256.clone(),
-    })
+    Ok(())
+}
+
+fn stream_restore_rollout_prefix_and_copy_suffix<W: Write>(
+    mut reader: impl BufRead,
+    prefix_bytes: u64,
+    original_session_meta_lines: &[String],
+    expected_before_sha256: &str,
+    expected_before_bytes: Option<u64>,
+    writer: &mut W,
+) -> std::io::Result<String> {
+    let mut source_hasher = Sha256::new();
+    let mut restored_prefix_hasher = Sha256::new();
+    let mut restored_prefix_bytes = 0u64;
+    let mut originals = original_session_meta_lines.iter();
+    let mut restored_session_meta_lines = 0usize;
+    let mut prefix_read = 0u64;
+    let mut line_buf = Vec::new();
+
+    {
+        let mut limited = reader.by_ref().take(prefix_bytes);
+        loop {
+            line_buf.clear();
+            let read = limited.read_until(b'\n', &mut line_buf)?;
+            if read == 0 {
+                break;
+            }
+            source_hasher.update(&line_buf);
+            prefix_read += read as u64;
+            let mut replaced = false;
+            if let Ok(text) = std::str::from_utf8(&line_buf) {
+                let (record_line, line_ending) = split_line_ending(text);
+                if is_valid_session_meta_line(record_line) {
+                    let Some(original_line) = originals.next() else {
+                        return Err(std::io::Error::other(
+                            "rollout session metadata count changed before rollback",
+                        ));
+                    };
+                    writer.write_all(original_line.as_bytes())?;
+                    writer.write_all(line_ending.as_bytes())?;
+                    restored_prefix_hasher.update(original_line.as_bytes());
+                    restored_prefix_hasher.update(line_ending.as_bytes());
+                    restored_prefix_bytes += (original_line.len() + line_ending.len()) as u64;
+                    restored_session_meta_lines += 1;
+                    replaced = true;
+                }
+            }
+            if !replaced {
+                writer.write_all(&line_buf)?;
+                restored_prefix_hasher.update(&line_buf);
+                restored_prefix_bytes += read as u64;
+            }
+        }
+    }
+
+    if prefix_read != prefix_bytes {
+        return Err(std::io::Error::other(BULK_SESSION_SOURCE_CHANGED_ERROR));
+    }
+    if originals.next().is_some()
+        || restored_session_meta_lines != original_session_meta_lines.len()
+    {
+        return Err(std::io::Error::other(
+            "rollout session metadata count changed before rollback",
+        ));
+    }
+    if format!("{:x}", restored_prefix_hasher.finalize()) != expected_before_sha256
+        || expected_before_bytes.is_some_and(|expected| expected != restored_prefix_bytes)
+    {
+        return Err(std::io::Error::other("rollout rollback hash mismatch"));
+    }
+
+    // 逐字节原样拷贝前缀之后的追加区 E，不做解析或重序列化。
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        source_hasher.update(&buffer[..read]);
+        writer.write_all(&buffer[..read])?;
+    }
+
+    Ok(format!("{:x}", source_hasher.finalize()))
 }
 
 fn stream_restore_rollout_session_meta_lines<W: Write>(
@@ -6800,6 +7506,116 @@ fn pending_recovery_result(home: &Path, target_provider: &str) -> Option<Provide
     Some(blocked)
 }
 
+fn pending_recovery_error(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Provider sync recovery is pending: {}。请在 Codex++ 管理器的会话维护中点击「恢复未完成修复」，完成后重试当前会话。",
+        path.display()
+    )
+}
+
+fn thread_rollout_recovery_blocked_error(path: &Path, reason: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Provider sync recovery is pending: {}（当前会话无法自动安全恢复：{reason:#}）。已保留原文件与备份，请先按上述原因核查会话文件与备份目录后再在 Codex++ 管理器的会话维护中处理「恢复未完成修复」，勿直接重复重试。",
+        path.display()
+    )
+}
+
+/// 在发送前准备阶段复用与「恢复未完成修复」相同的安全判定：
+/// - 涉及数据库/全局状态或不可确认范围的 journal 仍按事务约束整体阻塞；
+/// - 仅命中当前会话的可证明纯追加（`P || E` / `Q || E`）或未完成 rollout 改写，
+///   在全部预检通过后按会话安全恢复并更新 journal，再放行索引对齐；
+/// - 若当前会话存在真实内容冲突/缺失/并发写入，保留原文件并返回具体原因与下一步。
+fn resolve_or_block_recovery_journals_for_thread_prepare(
+    home: &Path,
+    thread_id: &str,
+) -> anyhow::Result<()> {
+    let root = home.join("backups_state/provider-sync");
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(pending_recovery_error(&root)),
+    };
+
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => return Err(pending_recovery_error(&root)),
+        };
+        let path = entry.path();
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(_) => return Err(pending_recovery_error(&path)),
+        };
+        if !kind.is_dir() {
+            continue;
+        }
+        let journal_path = path.join("recovery-journal.json");
+        match fs::symlink_metadata(&journal_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(pending_recovery_error(&journal_path)),
+            Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
+                return Err(pending_recovery_error(&journal_path));
+            }
+            Ok(_) => {}
+        }
+        let metadata = match fs::read(path.join("metadata.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        {
+            Some(metadata) => metadata,
+            None => return Err(pending_recovery_error(&journal_path)),
+        };
+        if metadata.get("managedBy").and_then(Value::as_str) != Some("Codex++ provider sync") {
+            return Err(pending_recovery_error(&journal_path));
+        }
+        let value = match fs::read(&journal_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        {
+            Some(value) => value,
+            None => return Err(pending_recovery_error(&journal_path)),
+        };
+        if value.get("version").and_then(Value::as_u64) != Some(1) {
+            return Err(pending_recovery_error(&journal_path));
+        }
+        if matches!(
+            value.get("state").and_then(Value::as_str),
+            Some("complete" | "rolled_back")
+        ) {
+            continue;
+        }
+        if metadata.get("namespace").and_then(Value::as_str) != Some("provider-sync") {
+            return Err(pending_recovery_error(&journal_path));
+        }
+        let Ok(parsed) = serde_json::from_value::<SyncJournal>(value) else {
+            return Err(pending_recovery_error(&journal_path));
+        };
+        if parsed.permits_thread_prepare(thread_id) {
+            continue;
+        }
+        if !parsed.can_resolve_thread_rollouts_for_prepare(thread_id) {
+            return Err(pending_recovery_error(&journal_path));
+        }
+        let loaded = SyncJournal::load_for_thread_prepare_recovery(&journal_path, home, thread_id)
+            .map_err(|error| thread_rollout_recovery_blocked_error(&journal_path, &error))?;
+        candidates.push((journal_path, loaded));
+    }
+
+    // 先完成全部只读安全分析；任一候选存在冲突即中止，不提前改写其他文件。
+    for (journal_path, journal) in &candidates {
+        journal
+            .inspect_thread_rollouts_for_prepare(thread_id)
+            .map_err(|error| thread_rollout_recovery_blocked_error(journal_path, &error))?;
+    }
+    for (journal_path, mut journal) in candidates {
+        journal
+            .resolve_thread_rollouts_for_prepare(thread_id)
+            .map_err(|error| thread_rollout_recovery_blocked_error(&journal_path, &error))?;
+    }
+    Ok(())
+}
+
 /// 返回未完成/无法确认安全的恢复位置；namespace 本身不可读时返回该目录供诊断。
 /// 只有 namespace 不存在，或全部受管 journal 明确完成，才返回 None。
 pub fn pending_recovery_journal(home: &Path) -> Option<PathBuf> {
@@ -7524,6 +8340,69 @@ mod rollback_tests {
                 .any(|cause| cause.to_string().contains("rollout rollback hash mismatch"))
         );
         assert_eq!(fs::read(&rollout).unwrap(), rewritten.into_bytes());
+    }
+
+    #[test]
+    fn restore_recovery_rollout_refuses_overwrite_on_concurrent_write_for_plain_and_compressed() {
+        let meta_before = r#"{"type":"session_meta","payload":{"id":"thread-1","model_provider":"openai","cwd":"/fixture"}}"#;
+        let history_event = r#"{"type":"event_msg","payload":{"type":"user_message","text":"hi"}}"#;
+        let p_text = format!("{meta_before}\n{history_event}\n");
+        let q_text = p_text.replace(r#""model_provider":"openai""#, r#""model_provider":"custom""#);
+        let appended_e = "{\"type\":\"thread_settings_applied\",\"payload\":{}}\n";
+        let q_append = format!("{q_text}{appended_e}");
+        let concurrent_text = format!("{q_append}{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"concurrent\"}}}}\n");
+        let p_sha = format!("{:x}", Sha256::digest(p_text.as_bytes()));
+        let q_sha = format!("{:x}", Sha256::digest(q_text.as_bytes()));
+
+        for compressed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let plain_path = temp.path().join("rollout-thread-1.jsonl");
+            let storage_path = if compressed {
+                plain_path.with_extension("jsonl.zst")
+            } else {
+                plain_path.clone()
+            };
+            let initial_bytes = if compressed {
+                zstd::stream::encode_all(q_append.as_bytes(), 1).unwrap()
+            } else {
+                q_append.as_bytes().to_vec()
+            };
+            let concurrent_bytes = if compressed {
+                zstd::stream::encode_all(concurrent_text.as_bytes(), 1).unwrap()
+            } else {
+                concurrent_text.as_bytes().to_vec()
+            };
+            fs::write(&storage_path, &initial_bytes).unwrap();
+
+            let rollout = crate::sync_journal::JournalRollout {
+                path: plain_path,
+                recovery_path: Some(storage_path.clone()),
+                before_sha256: p_sha.clone(),
+                after_sha256: q_sha.clone(),
+                before_bytes: Some(p_text.len() as u64),
+                after_bytes: Some(q_text.len() as u64),
+                original_meta_lines: vec![meta_before.to_string()],
+                original_mtime: None,
+                applied: None,
+                restored: false,
+            };
+
+            let error = restore_recovery_rollout_with_hook(&rollout, || {
+                fs::write(&storage_path, &concurrent_bytes)
+            })
+            .unwrap_err();
+            assert!(
+                error
+                    .chain()
+                    .any(|cause| cause.to_string().contains(BULK_SESSION_SOURCE_CHANGED_ERROR)),
+                "compressed={compressed}: {error:#}"
+            );
+            assert_eq!(
+                fs::read(&storage_path).unwrap(),
+                concurrent_bytes,
+                "concurrent write must be preserved untouched"
+            );
+        }
     }
 }
 
@@ -8698,16 +9577,21 @@ mod deleted_thread_tombstone_tests {
     fn tombstones_are_capped_by_dropping_the_oldest() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join(".codex");
-        fs::create_dir_all(&home).unwrap();
-
-        for index in 0..MAX_THREAD_TOMBSTONES + 3 {
-            record_thread_tombstone(&home, &format!("thread-{index:05}")).unwrap();
+        // 直接准备差一条满额的真实文件。只在达到上限和连续溢出时做原子写，
+        // 不为构造夹具反复读写并刷盘 4095 次。
+        let path = thread_tombstone_path(&home);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let ids: Vec<_> = (0..MAX_THREAD_TOMBSTONES + 3)
+            .map(|index| format!("thread-{index:05}"))
+            .collect();
+        let seed = MAX_THREAD_TOMBSTONES - 1;
+        fs::write(&path, serde_json::to_vec(&ids[..seed]).unwrap()).unwrap();
+        for (dropped, id) in ids[seed..].iter().enumerate() {
+            record_thread_tombstone(&home, id).unwrap();
+            let saved: Vec<String> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved, ids[dropped..dropped + MAX_THREAD_TOMBSTONES]);
         }
-
-        let ids = load_thread_tombstones(&home);
-        assert_eq!(ids.len(), MAX_THREAD_TOMBSTONES);
-        assert!(!ids.contains("thread-00000"), "最旧的墓碑先被丢掉");
-        assert!(ids.contains(&format!("thread-{:05}", MAX_THREAD_TOMBSTONES + 2)));
+        assert_eq!(load_thread_tombstones(&home), ids[3..].iter().cloned().collect());
     }
 
     /// 同一条会话重复删除只留一条墓碑。

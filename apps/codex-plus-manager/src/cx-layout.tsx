@@ -15,16 +15,15 @@ import type { CSSProperties, ReactNode } from "react";
 import { Plus, Search, X } from "lucide-react";
 import { t } from "./i18n";
 
-export function CxToolbar({ query, onQuery, placeholder, children }: {
+export function CxToolbar({ query, onQuery, placeholder, searchActions, children }: {
   query?: string;
   onQuery?: (value: string) => void;
   placeholder?: string;
+  searchActions?: ReactNode;
   /** 右侧操作（主按钮放最后）。 */
   children?: ReactNode;
 }) {
-  return (
-    <div className="cx-toolbar">
-      {onQuery ? (
+  const search = onQuery ? (
         <label className="cx-search">
           <Search aria-hidden="true" />
           <input aria-label={placeholder} onChange={(event) => onQuery(event.currentTarget.value)} placeholder={placeholder} value={query ?? ""} />
@@ -34,7 +33,10 @@ export function CxToolbar({ query, onQuery, placeholder, children }: {
             </button>
           ) : null}
         </label>
-      ) : <span className="cx-toolbar-spacer" />}
+  ) : <span className="cx-toolbar-spacer" />;
+  return (
+    <div className="cx-toolbar">
+      {searchActions ? <div className="cx-toolbar-search">{search}{searchActions}</div> : search}
       {children ? <div className="cx-toolbar-actions">{children}</div> : null}
     </div>
   );
@@ -89,11 +91,13 @@ export function CxCard({ children, className = "" }: { children: ReactNode; clas
   return <div className={`cx-card ${className}`.trim()}>{children}</div>;
 }
 
-export function CxRow({ icon, title, badges, detail, children, onClick, muted = false, selected = false, className = "", tooltip, handle, rowRef, style, dragging }: {
+export function CxRow({ icon, title, badges, detail, aside, children, onClick, muted = false, selected = false, className = "", tooltip, handle, rowRef, style, dragging }: {
   icon?: ReactNode;
   title: ReactNode;
   badges?: ReactNode;
   detail?: ReactNode;
+  /** 右侧辅助读数（额度、Key 预览、倍率、余额等），右对齐排在右侧控件左边，仍属于整行可点区。 */
+  aside?: ReactNode;
   /** 右侧控件：开关、按钮、下拉、箭头。 */
   children?: ReactNode;
   /** 整行可点（打开详情）；右侧控件自己的点击要 stopPropagation。 */
@@ -118,6 +122,7 @@ export function CxRow({ icon, title, badges, detail, children, onClick, muted = 
         </span>
         {detail ? <span className="cx-row-detail">{detail}</span> : null}
       </span>
+      {aside ? <span className="cx-row-aside">{aside}</span> : null}
     </>
   );
   return (

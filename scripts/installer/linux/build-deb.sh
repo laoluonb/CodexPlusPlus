@@ -192,7 +192,7 @@ Version: ${VERSION}
 Section: misc
 Priority: optional
 Architecture: ${ARCH}
-Maintainer: BigPizzaV3 <1727732@qq.com>
+Maintainer: BigPizzaV3 <237402563+BigPizzaV3@users.noreply.github.com>
 Installed-Size: ${installed_size}
 Depends: ${dependencies}, libayatana-appindicator3-1
 Recommends: codex

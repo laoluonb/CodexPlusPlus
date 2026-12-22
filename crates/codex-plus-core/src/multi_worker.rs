@@ -7,6 +7,103 @@ mod windows_process_tree;
 #[cfg(windows)]
 use windows_process_tree::CodexInstanceProcessTree;
 
+/// 托盘恢复持有监听者的进程句柄，不能使用 worker 的 PID 或客户端传来的 PID。
+#[cfg(windows)]
+pub struct CodexWindow(crate::windows_integration::TrackedWindowsProcess);
+
+#[cfg(windows)]
+impl CodexWindow {
+    pub fn capture(
+        port: u16,
+        app_dir: Option<&Path>,
+        identity: Option<&CodexInstanceIdentity>,
+    ) -> Option<Self> {
+        let executable = match identity {
+            Some(id) => id.executable.clone(),
+            None => crate::app_paths::build_codex_executable(
+                &crate::app_paths::resolve_codex_app_dir(app_dir)?,
+            ),
+        };
+        let process = crate::windows_integration::capture_debug_listener(port, &executable).ok()??;
+        if let Some(id) = identity
+            && (id.debug_port != port
+                || id.process_id != process.process_id
+                || id.process_birth_id != process.birth_id)
+        {
+            return None;
+        }
+        Some(Self(process))
+    }
+
+    /// Windows FILETIME 超过 JS 安全整数范围。该字符串只用于比较，永不解析成 PID。
+    pub fn key(&self) -> String {
+        format!("{}-{}", self.0.process_id, self.0.birth_id)
+    }
+
+    pub fn restore(&self) -> bool {
+        self.0.is_alive().unwrap_or(false)
+            && crate::windows_integration::activate_process_window(self.0.process_id)
+    }
+}
+
+/// 仅在多开 worker 启动时调用：把管道留在不继承的句柄，标准流改接空设备。
+#[cfg(unix)]
+pub fn detach_remote_control_stdio() -> anyhow::Result<(std::fs::File, std::fs::File)> {
+    use std::{
+        fs::{File, OpenOptions},
+        io,
+        os::fd::{AsFd, AsRawFd},
+    };
+
+    let input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    let null = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")?;
+    for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO] {
+        // SAFETY: null is open and distinct from both inherited standard descriptors.
+        if unsafe { libc::dup2(null.as_raw_fd(), fd) } == -1 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok((input, output))
+}
+
+#[cfg(windows)]
+pub fn detach_remote_control_stdio() -> anyhow::Result<(std::fs::File, std::fs::File)> {
+    use std::{
+        fs::{File, OpenOptions},
+        os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
+    };
+    use windows::Win32::{
+        Foundation::HANDLE,
+        System::Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle},
+    };
+
+    let null = OpenOptions::new().read(true).write(true).open("NUL")?;
+    // SAFETY: the worker owns two distinct pipe handles from the parent. No code
+    // has started using stdio yet. The cloned handles are not inheritable.
+    unsafe {
+        let input = GetStdHandle(STD_INPUT_HANDLE)?;
+        let output = GetStdHandle(STD_OUTPUT_HANDLE)?;
+        anyhow::ensure!(
+            !input.is_invalid() && !output.is_invalid(),
+            "缺少多开 worker 管道"
+        );
+        let reader = File::from(BorrowedHandle::borrow_raw(input.0).try_clone_to_owned()?);
+        let writer = File::from(BorrowedHandle::borrow_raw(output.0).try_clone_to_owned()?);
+        let raw_null = HANDLE(null.as_raw_handle());
+        SetStdHandle(STD_INPUT_HANDLE, raw_null)?;
+        // The standard handle table does not duplicate NUL; keep it until process exit.
+        let _ = null.into_raw_handle();
+        drop(OwnedHandle::from_raw_handle(input.0));
+        SetStdHandle(STD_OUTPUT_HANDLE, raw_null)?;
+        drop(OwnedHandle::from_raw_handle(output.0));
+        Ok((reader, writer))
+    }
+}
+
 /// 端口只是连接地址；停止实例必须核验保存的进程身份，不能依赖 CDP 健康。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

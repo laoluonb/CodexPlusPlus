@@ -12,6 +12,8 @@
 //! `*.openai.com` / `chatgpt.com` 会附带登录 token），不能改。
 
 pub mod account_settings;
+#[cfg(any(windows, test))]
+mod native_images;
 pub mod plugins;
 mod recordings;
 
@@ -195,6 +197,14 @@ pub enum ReplySource {
 
 /// 决定一个请求怎么应答。
 pub fn reply_for(method: &str, path: &str) -> (ReplySource, Reply) {
+    reply_for_with_store(method, path, account_settings::store)
+}
+
+fn reply_for_with_store(
+    method: &str,
+    path: &str,
+    store: impl FnOnce() -> account_settings::AccountSettingsStore,
+) -> (ReplySource, Reply) {
     let path_only = path.split('?').next().unwrap_or(path);
     if path_only.ends_with("/oauth/token") {
         return (ReplySource::Token, token_reply());
@@ -209,16 +219,12 @@ pub fn reply_for(method: &str, path: &str) -> (ReplySource, Reply) {
             },
         );
     }
-    // 强调色跟着账号走：改的时候存下来、原样回写（见 [`account_settings`]）。
+    // 账号级设置（强调色、可用推理级别 / 持续模式等）：改的时候存下来、原样回写（见 [`account_settings`]）。
     if path_only.ends_with("/settings/account_user_setting") {
-        let settings_user = recordings()
-            .get(&format!("GET {SETTINGS_USER_PATH}"))
-            .map(|recording| recording.body)
-            .unwrap_or("{}");
         let (status, body) = account_settings::account_user_setting_reply(
             path,
-            settings_user,
-            &account_settings::store(),
+            settings_user_baseline_body(),
+            &store(),
         );
         return (
             ReplySource::Synthetic,
@@ -229,11 +235,36 @@ pub fn reply_for(method: &str, path: &str) -> (ReplySource, Reply) {
             },
         );
     }
-    if let Some(recording) = recordings().get(&format!("{method} {path_only}")) {
-        let mut body = personalize(path_only, recording.body);
-        if path_only == SETTINGS_USER_PATH {
-            // 录制里的强调色是录制那个账号的（black），换成本机记的，没改过是 default。
-            body = account_settings::with_saved_theme(&body, &account_settings::store().chat_theme());
+    let matched_recording = recordings()
+        .get(&format!("{method} {path_only}"))
+        .map(|recording| (path_only, recording))
+        .or_else(|| {
+            // 新版定时任务表用 POST 分页，和旧版 GET 共用列表结构。页面直接
+            // flatMap(page => page.items)，返回 {} 会产生 [undefined]（#3769）。
+            // 只复用查询响应，不能将保存、删除或本机存储登记误当成列表。
+            if method == "POST" && path_only == "/backend-api/automations/query" {
+                return recordings()
+                    .get("GET /backend-api/automations")
+                    .map(|recording| ("/backend-api/automations", recording));
+            }
+            // Codex / ChatGPT 26.1201 新增 `/backend-api/accounts/check/v4-promotion-eligibility`
+            // 等版本路径并读取 `.accounts[accountId]`（#3618）：未单独录制时复用账号检查录制体。
+            const ACCOUNTS_CHECK_CANONICAL: &str = "/backend-api/accounts/check/v4-2023-04-27";
+            if method.eq_ignore_ascii_case("GET")
+                && path_only.starts_with("/backend-api/accounts/check/")
+            {
+                recordings()
+                    .get(&format!("GET {ACCOUNTS_CHECK_CANONICAL}"))
+                    .map(|recording| (ACCOUNTS_CHECK_CANONICAL, recording))
+            } else {
+                None
+            }
+        });
+    if let Some((canonical_path, recording)) = matched_recording {
+        let mut body = personalize(canonical_path, recording.body);
+        if canonical_path == SETTINGS_USER_PATH {
+            // 录制里的账号级设置（强调色、可用推理级别 / 持续模式等）换成本机记的值。
+            body = account_settings::with_saved_settings(&body, &store());
         }
         return (
             ReplySource::Recorded,
@@ -284,6 +315,12 @@ fn synthetic_reply(method: &str, path: &str) -> Reply {
         r#"{"one_time":{"tiers":[]},"auto_reload":{"tiers":[]}}"#.to_string()
     } else if path.ends_with("/payments/payment_methods") {
         r#"{"payment_methods":[]}"#.to_string()
+    } else if path.contains("/accounts/") && path.ends_with("/settings") {
+        // 新版 Codex 桌面端启动时会调 `GET /backend-api/accounts/<id>/settings` 并用 Zod 校验
+        // `beta_settings`（必填 bool map）；缺该字段会报「无法加载工作空间设置」并跳回登录页（#3546）。
+        format!(
+            r#"{{"workspace_id":"{ACCOUNT_ID}","beta_settings":{{}},"beta_settings_str":{{}},"beta_settings_dict":{{}},"permissions":[]}}"#
+        )
     } else if path.ends_with("/notifications/settings") {
         // 设置 → 通知页直接调用 `settings.map(...)`，缺 `settings` 数组会崩溃。
         r#"{"settings":[],"page_slack":null}"#.to_string()
@@ -404,6 +441,25 @@ const JSON: &str = "application/json";
 /// 账号设置（强调色等）的接口路径。
 const SETTINGS_USER_PATH: &str = "/backend-api/settings/user";
 
+/// 录制的 `GET /backend-api/settings/user` 基线响应正文，供兼容后端与本地桥接共读同一份基线。
+pub fn settings_user_baseline_body() -> &'static str {
+    recordings()
+        .get(&format!("GET {SETTINGS_USER_PATH}"))
+        .map(|recording| recording.body)
+        .unwrap_or("{}")
+}
+
+/// 本地假登录 JWT 需要携带的 OAuth scope：与 `gateway::accounts::CHATGPT_SCOPES` 一致，
+/// 桌面端会校验 `api.connectors.read` / `api.connectors.invoke` 判定登录态（#2908 / #3515）。
+const FAKE_TOKEN_SCOPES: &[&str] = &[
+    "openid",
+    "profile",
+    "email",
+    "offline_access",
+    "api.connectors.read",
+    "api.connectors.invoke",
+];
+
 /// 本地签发的登录 token。桌面只解码 payload，不验签。
 fn token_reply() -> Reply {
     let token = signed_token(PLAN);
@@ -415,6 +471,7 @@ fn token_reply() -> Reply {
             "id_token": token,
             "refresh_token": "local-refresh",
             "token_type": "Bearer",
+            "scope": FAKE_TOKEN_SCOPES.join(" "),
             "expires_in": TOKEN_TTL_SECS,
         }))
         .unwrap_or_else(|_| "{}".to_string()),
@@ -432,6 +489,7 @@ fn signed_token(plan: &str) -> String {
         "email": profile().email,
         "name": profile().name,
         "exp": exp,
+        "scp": FAKE_TOKEN_SCOPES,
         "https://api.openai.com/auth": {
             "chatgpt_account_id": ACCOUNT_ID,
             "chatgpt_plan_type": plan,
@@ -442,7 +500,8 @@ fn signed_token(plan: &str) -> String {
     format!("{header}.{payload}.sig")
 }
 
-/// 登录 token 里的邮箱、名字是不是当前资料：改了资料要重写 `auth.json`，桌面才显示新名字。
+/// 登录 token 里的邮箱、名字与必需 scope 是否已是最新格式：
+/// 改了资料或存量旧假 token 缺 `api.connectors.*` scope 时要重写 `auth.json`（#3515）。
 pub fn token_matches_profile(token: &str) -> bool {
     use base64::Engine;
     let Some(claims) = token
@@ -454,8 +513,17 @@ pub fn token_matches_profile(token: &str) -> bool {
         return false;
     };
     let profile = profile();
+    let scopes: Vec<&str> = claims
+        .get("scp")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let has_required_scopes = FAKE_TOKEN_SCOPES
+        .iter()
+        .all(|required| scopes.contains(required));
     claims.get("email").and_then(Value::as_str) == Some(profile.email.as_str())
         && claims.get("name").and_then(Value::as_str) == Some(profile.name.as_str())
+        && has_required_scopes
 }
 
 fn b64(value: &Value) -> String {
@@ -597,6 +665,10 @@ pub async fn start() -> anyhow::Result<()> {
             anyhow::bail!("兼容服务绑定 127.0.0.1:{PORT} 失败：{error}（端口可能被占用）")
         }
     };
+    // macOS 等系统把 `localhost` 同时解析为 `127.0.0.1` 与 `::1`（#3618）：尽力同时监听 IPv6 回环，
+    // 避免客户端优先尝试 `[::1]:8000` 时直接被拒；禁用了 IPv6 的环境忽略失败即可。
+    let ipv6_listener = tokio::net::TcpListener::bind(("::1", PORT)).await.ok();
+    let ipv6_bound = ipv6_listener.is_some();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let previous = SERVER
@@ -611,7 +683,7 @@ pub async fn start() -> anyhow::Result<()> {
         let _ = previous.shutdown.send(true);
     }
     tokio::spawn(async move {
-        serve(listener, acceptor, shutdown_rx).await;
+        serve(listener, ipv6_listener, acceptor, shutdown_rx).await;
         // 被 stop 或任务自己结束时只清自己这一代，别把后来启动的那个句柄清掉。
         let mut server = SERVER.lock().expect("chatgpt compat server lock");
         if server
@@ -623,7 +695,7 @@ pub async fn start() -> anyhow::Result<()> {
     });
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "chatgpt_compat.started",
-        json!({ "port": PORT, "recordings": recordings().len() }),
+        json!({ "port": PORT, "ipv6": ipv6_bound, "recordings": recordings().len() }),
     );
     Ok(())
 }
@@ -635,24 +707,59 @@ pub fn stop() {
     }
 }
 
+async fn accept_optional(
+    listener: Option<&tokio::net::TcpListener>,
+) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn serve(
     listener: tokio::net::TcpListener,
+    ipv6_listener: Option<tokio::net::TcpListener>,
     acceptor: tokio_rustls::TlsAcceptor,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
+    let logged_errors = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     loop {
-        tokio::select! {
+        let accepted = tokio::select! {
             _ = shutdown.changed() => break,
-            accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { continue };
-                let acceptor = acceptor.clone();
-                tokio::spawn(async move {
-                    if let Ok(stream) = acceptor.accept(stream).await {
-                        let _ = handle_connection(stream).await;
+            accepted = listener.accept() => accepted,
+            accepted = accept_optional(ipv6_listener.as_ref()) => accepted,
+        };
+        let Ok((stream, peer)) = accepted else { continue };
+        let acceptor = acceptor.clone();
+        let logged_errors = logged_errors.clone();
+        tokio::spawn(async move {
+            match acceptor.accept(stream).await {
+                Ok(stream) => {
+                    if let Err(error) = handle_connection(stream).await
+                        && logged_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20
+                    {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "chatgpt_compat.connection_failed",
+                            json!({
+                                "peer": peer.to_string(),
+                                "error": error.to_string(),
+                            }),
+                        );
                     }
-                });
+                }
+                Err(error) => {
+                    if logged_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "chatgpt_compat.tls_accept_failed",
+                            json!({
+                                "peer": peer.to_string(),
+                                "error": error.to_string(),
+                            }),
+                        );
+                    }
+                }
             }
-        }
+        });
     }
 }
 
@@ -672,6 +779,18 @@ async fn handle_connection(
     let method = parts.next().unwrap_or("GET").to_string();
     let path = parts.next().unwrap_or("/").to_string();
     let path_only = path.split('?').next().unwrap_or(&path);
+    #[cfg(windows)]
+    if native_images::candidate(&method, path_only, &body)
+        && native_images::allowed_headers_for(&method, path_only, &request)
+        && native_images::enabled()
+        && let Some(session) = native_images::Session::capture(
+            stream.get_ref().0.peer_addr()?, stream.get_ref().0.local_addr()?,
+        )
+        && native_images::handle(&session, &mut stream, &method, &path, &body, req.body_too_large).await?
+    {
+        stream.shutdown().await?;
+        return Ok(());
+    }
     // 原生语音听写（`POST /backend-api/transcribe`）：复用 Codex++ 语音转写后端
     // （同时支持云端 OpenAI 兼容 ASR 与本地 SenseVoice 多格式解码）。音频与文本不落日志。
     if method.eq_ignore_ascii_case("POST") && path_only.ends_with("/transcribe") {
@@ -901,6 +1020,11 @@ async fn read_request(
     }
     let headers = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
     let limit = body_limit_for_headers(&headers);
+    #[cfg(windows)]
+    let limit = if native_images::upload_headers(&headers) && native_images::enabled()
+        && native_images::Session::capture(stream.get_ref().0.peer_addr()?, stream.get_ref().0.local_addr()?).is_some() {
+        20 * 1024 * 1024
+    } else { limit };
     let initial = buffer[header_end.min(buffer.len())..].to_vec();
     let is_chunked = request_header(&headers, "transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
@@ -992,6 +1116,31 @@ mod tests {
         let auth = &claims["https://api.openai.com/auth"];
         assert_eq!(auth["chatgpt_account_id"], ACCOUNT_ID);
         assert_eq!(auth["chatgpt_plan_type"], PLAN);
+    }
+
+    #[test]
+    fn scheduled_tasks_query_matches_recorded_list_without_intercepting_writes() {
+        let (source, list) = reply_for("GET", "/backend-api/automations?filter=local&limit=100");
+        assert_eq!(source, ReplySource::Recorded);
+        let expected = json!({"items": [], "cursor": null});
+        assert_eq!(serde_json::from_str::<Value>(&list.body).unwrap(), expected);
+        for path in ["/backend-api/automations/query", "/backend-api/automations/query?scope=all"] {
+            let (_, page) = reply_for("POST", path);
+            assert_eq!(page.status, 200);
+            assert_eq!(serde_json::from_str::<Value>(&page.body).unwrap(), expected, "{path}");
+        }
+        for path in [
+            "/backend-api/automations/save",
+            "/backend-api/automations/remove",
+            "/backend-api/automations/set_status",
+            "/backend-api/automations/local_storage_enrollment",
+            "/backend-api/other/automations/query",
+        ] {
+            let (_, reply) = reply_for("POST", path);
+            assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap(), json!({}), "{path}");
+        }
+        let (_, suggested) = reply_for("GET", "/backend-api/suggested_automations");
+        assert!(serde_json::from_str::<Value>(&suggested.body).unwrap().is_array());
     }
 
     #[test]
@@ -1103,7 +1252,7 @@ mod tests {
         let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await else { return };
         let port = listener.local_addr().unwrap().port();
         let (_tx, rx) = tokio::sync::watch::channel(false);
-        tokio::spawn(serve(listener, acceptor, rx));
+        tokio::spawn(serve(listener, None, acceptor, rx));
 
         let client = reqwest::Client::builder()
             .add_root_certificate(reqwest::Certificate::from_pem(cert.cert_pem.as_bytes()).unwrap())
@@ -1123,6 +1272,18 @@ mod tests {
             .await
             .unwrap();
         assert!(token["access_token"].as_str().unwrap().contains('.'));
+        let page: Value = client
+            .post(format!("{base}/backend-api/automations/query"))
+            .json(&json!({"scope": "all", "status": "all", "cursor": null}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page, json!({"items": [], "cursor": null}));
         let missing = client.get(format!("{base}/.well-known/openid-configuration")).send().await.unwrap();
         assert_eq!(missing.status().as_u16(), 404);
         // 1.3MB 的 statsig 录制要完整读回来。
@@ -1337,5 +1498,119 @@ mod tests {
         let mut cursor = std::io::Cursor::new(&chunked[..]);
         let (_, too_large) = read_chunked_body(&mut cursor, Vec::new(), 8).await.unwrap();
         assert!(too_large);
+    }
+
+    #[test]
+    fn fake_token_carries_connectors_scopes_and_upgrades_legacy_tokens() {
+        use base64::Engine;
+        let _guard = PROFILE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        set_profile(Profile::default());
+        let reply = token_reply();
+        assert_eq!(reply.status, 200);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        let scope_str = body["scope"].as_str().unwrap();
+        assert!(scope_str.contains("api.connectors.read"));
+        assert!(scope_str.contains("api.connectors.invoke"));
+        let id_token = body["id_token"].as_str().unwrap();
+        assert!(token_matches_profile(id_token));
+
+        let payload_b64 = id_token.split('.').nth(1).unwrap();
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .unwrap();
+        let claims: Value = serde_json::from_slice(&bytes).unwrap();
+        let scopes: Vec<&str> = claims["scp"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for required in FAKE_TOKEN_SCOPES {
+            assert!(scopes.contains(required), "missing scope {required}");
+        }
+
+        // 存量旧假 token 邮箱和名字都一致，但缺 `scp`：必须判为不匹配，触发 write_auth 原地升级。
+        let legacy_header = b64(&json!({ "alg": "none", "typ": "JWT" }));
+        let legacy_payload = b64(&json!({
+            "email": profile().email,
+            "name": profile().name,
+            "exp": 9_999_999_999u64,
+        }));
+        let legacy_token = format!("{legacy_header}.{legacy_payload}.sig");
+        assert!(!token_matches_profile(&legacy_token));
+    }
+
+    #[test]
+    fn workspace_settings_reply_includes_required_beta_settings() {
+        let (source, reply) = reply_for("GET", "/backend-api/accounts/acc-local/settings?foo=bar");
+        assert_eq!(source, ReplySource::Synthetic);
+        assert_eq!(reply.status, 200);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(body["workspace_id"], ACCOUNT_ID);
+        assert!(body["beta_settings"].is_object());
+        assert!(body["permissions"].is_array());
+    }
+
+    #[test]
+    fn accounts_check_version_variants_fall_back_to_recorded_accounts_payload() {
+        let _guard = PROFILE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        set_profile(Profile::from_settings("Local Dev", "localdev", "dev@example.com"));
+        let (source, reply) = reply_for(
+            "GET",
+            "/backend-api/accounts/check/v4-promotion-eligibility?timezone_offset_min=-480",
+        );
+        assert_eq!(source, ReplySource::Recorded);
+        assert_eq!(reply.status, 200);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        assert!(
+            body["accounts"].is_object(),
+            "accounts/check 变体路径必须返回 accounts 对象（#3618）"
+        );
+        set_profile(Profile::default());
+    }
+
+    #[test]
+    fn reply_for_account_user_setting_persists_reasoning_effort_visibility_to_settings_user() {
+        // 只给这次路由传入临时存储，避免影响并行测试读取的进程状态目录。
+        let state_dir = tempfile::tempdir().unwrap();
+        let store = || {
+            account_settings::AccountSettingsStore::at(state_dir.path().join("settings.json"))
+        };
+
+        let (patch_source, patch_reply) = reply_for_with_store(
+            "PATCH",
+            "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility&value=%7B%22none%22%3Atrue%2C%22low%22%3Atrue%2C%22medium%22%3Atrue%2C%22high%22%3Atrue%2C%22xhigh%22%3Atrue%2C%22max%22%3Atrue%2C%22ultra%22%3Atrue%2C%22persistent%22%3Atrue%7D",
+            &store,
+        );
+        assert_eq!(patch_source, ReplySource::Synthetic);
+        assert_eq!(patch_reply.status, 200);
+        let patch_body: Value = serde_json::from_str(&patch_reply.body).unwrap();
+        assert_eq!(
+            patch_body["model_picker_reasoning_effort_visibility"],
+            json!({
+                "enabled": ["none", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                "source": "user",
+                "uses_defaults": false
+            })
+        );
+
+        let (get_source, get_reply) =
+            reply_for_with_store("GET", "/backend-api/settings/user", store);
+        assert_eq!(get_source, ReplySource::Recorded);
+        assert_eq!(get_reply.status, 200);
+        let get_body: Value = serde_json::from_str(&get_reply.body).unwrap();
+        assert_eq!(
+            get_body["settings"]["model_picker_reasoning_effort_visibility"],
+            json!({
+                "enabled": ["none", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                "source": "user",
+                "uses_defaults": false
+            }),
+            "GET /backend-api/settings/user 必须回放已保存的推理级别可见性"
+        );
     }
 }

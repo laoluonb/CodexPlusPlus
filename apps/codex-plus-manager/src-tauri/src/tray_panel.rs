@@ -139,10 +139,12 @@ fn hide_window<R: Runtime>(window: &tauri::WebviewWindow<R>) {
         HideAction::Nothing => {}
         HideAction::Hide => {
             let _ = window.hide();
+            crate::sync_webview_visibility(window, false);
         }
         HideAction::SyncThenHide => {
             let _ = window.show();
             let _ = window.hide();
+            crate::sync_webview_visibility(window, false);
         }
     }
 }
@@ -173,6 +175,7 @@ fn toggle<R: Runtime>(app: &AppHandle<R>, anchor: PhysicalPosition<f64>) {
         return;
     }
     place(&window, anchor);
+    crate::sync_webview_visibility(&window, true);
     let _ = window.show();
     round_corners(app, &window);
     let _ = window.set_focus();
@@ -285,6 +288,11 @@ pub async fn tray_panel_action<R: Runtime>(app: AppHandle<R>, action: String) {
             hide(&app);
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || crate::show_main_window_from(&handle));
+        }
+        "windows" if cfg!(windows) => {
+            hide(&app);
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || crate::show_codex_windows(&handle));
         }
         "quit" => {
             crate::request_app_exit(&app);

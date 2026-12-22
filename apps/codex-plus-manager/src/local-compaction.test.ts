@@ -10,7 +10,7 @@ import {
   stripImageGenerationToolEnabled,
   stripResponsesImageDetailEnabled,
   stripResponsesOutputEncryptedContentEnabled,
-  imageCompressEnabled,
+  imageCompressEnabled, zstdRequestCompressionEnabled,
   pureApiImageGenerationEnabled,
   modelRouteSaveRequiresRestart,
   normalizeRelayModelRoutes,
@@ -66,7 +66,7 @@ test("experimental local compaction is per-provider and starts the helper only w
 
 test("checkbox draft and generated config route to proxy and restore the real upstream on disable", () => {
   const context = vm.createContext({
-    requestCompatibilityEnabled, stripImageGenerationToolEnabled, stripResponsesImageDetailEnabled, stripResponsesOutputEncryptedContentEnabled, imageCompressEnabled, pureApiImageGenerationEnabled, independentProxyEnabled, PROTOCOL_PROXY_BASE_URL, localCompactionPromptAtEndEnabled, normalizeRelayModelRoutes,
+    requestCompatibilityEnabled, stripImageGenerationToolEnabled, stripResponsesImageDetailEnabled, stripResponsesOutputEncryptedContentEnabled, imageCompressEnabled, zstdRequestCompressionEnabled, pureApiImageGenerationEnabled, independentProxyEnabled, PROTOCOL_PROXY_BASE_URL, localCompactionPromptAtEndEnabled, normalizeRelayModelRoutes,
     relaySessionProvider: () => "custom",
     sessionProviderForProtocol: (provider: string) => provider,
     isAggregateRelayProfile: () => false,
@@ -126,7 +126,7 @@ test("provider checkbox binds draft state and is hidden for Anthropic and aggreg
   assert.match(checkbox, /updateDraft\(\{ localCompactionPromptAtEnd: event\.currentTarget\.checked \}\)/);
   assert.match(checkbox, /type="checkbox"/);
   assert.match(checkbox, /本地压缩缓存复用（实验）/);
-  assert.match(checkbox, /仅支持直连供应商，暂不支持经本地服务/);
+  assert.doesNotMatch(checkbox, /暂不支持经本地服务/);
   assert.match(checkbox, /缓存按 Key 隔离，切换或轮换 Key 可能降低命中率/);
   assert.match(checkbox, /实测可改善压缩请求的缓存命中概率/);
   assert.doesNotMatch(checkbox, /用户实测/);

@@ -14,6 +14,8 @@ export type NativeAuthState = {
   accounts: SavedAuthAccount[];
   drift: string | null;
   restartBlockedReason?: string | null;
+  metadataRepairAvailable?: boolean;
+  currentLoginRevision?: string | null;
   /** 选的是「本地账号」（用 API Key 解锁 ChatGPT 专属入口）。 */
   localLogin?: boolean;
   /** 「本地账号」现在不能用的原因（官方登录供应商等）。 */
@@ -40,7 +42,37 @@ export function savedAuthLabel(account: SavedAuthAccount): string {
 }
 
 /** 下拉的值换成 `set_codex_login_identity` 的参数。 */
-export function loginIdentityArgs(value: string): { kind: "account" | "local" | "none"; accountRef: string | null } {
+export function loginIdentityArgs(value: string): { kind: "account" | "current" | "local" | "none"; accountRef: string | null } {
+  if (value.startsWith("current:")) return { kind: "current", accountRef: value.slice("current:".length) };
   if (value.startsWith("account:")) return { kind: "account", accountRef: value.slice("account:".length) };
   return { kind: value === "local" ? "local" : "none", accountRef: null };
+}
+
+/**
+ * 是否展示独立的「Codex 登录身份」选择器。
+ *
+ * 直连纯官方账号时，上方供应商列表已经直接选定了官方账号（切换别的账号也在列表里点「使用」），
+ * 且虚拟账号在此模式下不可用；此时再放一个身份下拉只会重复。
+ * 配置切换关闭（列表隐藏）或虚拟账号仍残留开启时保留显示，便于查看或切回。
+ */
+export function shouldShowCodexLoginIdentity(options: {
+  relayProfilesEnabled: boolean;
+  mode: "direct" | "aggregate";
+  activeOfficialDirect: boolean;
+  localLoginEnabled?: boolean;
+}): boolean {
+  return !(
+    options.relayProfilesEnabled
+    && options.mode === "direct"
+    && options.activeOfficialDirect
+    && !options.localLoginEnabled
+  );
+}
+
+/** 仅允许修复当前已选、仍匹配的真实账号。不能借此应用尚未确认的下拉选择。 */
+export function metadataRepairAccount(state: NativeAuthState | null, pending: boolean): string | null {
+  if (!state?.managed || !state.metadataRepairAvailable || state.localLogin || pending
+      || state.drift || state.restartBlockedReason || state.selection?.mode !== "account") return null;
+  const ref = state.selection.accountRef;
+  return ref && ref === state.actualAccountRef && state.accounts.some((account) => account.id === ref) ? ref : null;
 }

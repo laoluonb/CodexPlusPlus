@@ -76,7 +76,10 @@ fn manager_close_minimizes_to_tray_without_confirmation() {
     assert!(lib_rs.contains("let _ = close_event_window.hide();"));
     assert!(!lib_rs.contains("startup_is_transient()"));
     // 登录启动可以按已有设置隐藏窗口，手动打开仍保持可见。
-    assert!(lib_rs.contains("build_main_window(app.handle(), url, !start_minimized)"));
+    // #3794：窗口先按隐藏创建，等前端就绪后再在主线程显示（避免闪一帧空白）。
+    assert!(lib_rs.contains("build_main_window(app.handle(), url, false)"));
+    assert!(lib_rs.contains("main_window_wait_ready().await"));
+    assert!(lib_rs.contains("show_main_window(&ready_app)"));
     assert!(lib_rs.contains(".visible(visible)"));
     assert!(lib_rs.contains("codex_plus_launcher::shutdown()"));
     assert!(!app_tsx.contains("CloseConfirmDialog"));
@@ -399,7 +402,7 @@ fn relay_settings_keeps_profile_config_and_auth_files_isolated() {
     assert!(app_tsx.contains("return \"apply_relay_injection\""));
     assert!(app_tsx.contains("const createNewAggregateProfile = (mode: AggregateMode)"));
     assert!(app_tsx.contains("onClick={() => createNewAggregateProfile("));
-    // 上游改成直接打开编辑弹窗，不再显示旧的「已打开详情」提示。
+    assert!(app_tsx.contains("再创建聚合供应商"));
     assert!(app_tsx.contains("setNewProfileDraft(draft);"));
     assert!(app_tsx.contains("const detailProfile = newProfileDraft ||"));
     assert!(app_tsx.contains("profile={detailProfile}"));

@@ -341,6 +341,55 @@ describe("provider resume RPC gate without context helpers", () => {
     assert.equal(env.calls[0].method, "thread/read");
     assert.equal(env.sent.at(-1)![0], "resolve");
   });
+
+  it("includes per-model context config and zero unload delay when provider resume reloads a thread (#3837)", async () => {
+    const calls: any[] = [];
+    const window = { __codexPlusUnloadWaitTimeoutMs: 1500, __codexPlusUnloadWaitPollMs: 100 } as any;
+    const settings: any = {
+      providerSyncEnabled: true,
+      relayProfilesEnabled: true,
+      activeRelayId: "relay",
+      relayProfiles: [{ id: "relay", relayMode: "pureApi", configContents: 'model_provider = "custom"' }],
+    };
+    let status = "idle";
+    let source = "openai";
+    const postJson = async (_route: string, payload: any) => {
+      source = payload.target_provider;
+      return { status: "ok" };
+    };
+    const api = new Function(
+      "window", "codexPlusBackendSettings", "codexModelCatalog", "sendCodexPlusDiagnostic",
+      "postJson", "codexAppServerPreparationTimeoutMs",
+      "codexPerModelContextEnabled", "codexThreadRuntimeContext", "codexThreadContextConfig",
+      `${provider}\nreturn { align: prepareCodexThreadProviderResume };`,
+    )(
+      window, settings, {}, () => {}, postJson, 2000,
+      () => true,
+      async () => ({
+        model: "chosen",
+        config: { model_context_window: 500000, model_auto_compact_token_limit: 450000 },
+        signature: '["native",500000,450000]',
+      }),
+      (config: any, context: any) => ({ thread_unload_delay_secs: 0, ...config, ...context.config }),
+    );
+    const sendRequest = async (method: string, params: any) => {
+      calls.push({ method, params });
+      if (method === "thread/read") {
+        return { thread: { id: params.threadId, status: { type: status }, modelProvider: source, model: "chosen" } };
+      }
+      if (method === "config/read") return { config: { model_provider: "custom" } };
+      if (method === "thread/unsubscribe") { status = "notLoaded"; return { status: "ok" }; }
+      if (method === "thread/resume") { status = "idle"; return { modelProvider: "custom", model: "chosen", thread: { id: params.threadId } }; }
+      return {};
+    };
+    await api.align({ threadId: "thread", model: "chosen" }, "local", sendRequest, null, null, null, true);
+    const resumeCall = calls.find((call) => call.method === "thread/resume");
+    assert.ok(resumeCall);
+    assert.equal(resumeCall.params.config?.thread_unload_delay_secs, 0);
+    assert.equal(resumeCall.params.config?.model_context_window, 500000);
+    assert.equal(resumeCall.params.config?.model_auto_compact_token_limit, 450000);
+    assert.equal(window.__codexPlusThreadContexts?.get("thread"), '["native",500000,450000]');
+  });
 });
 
 describe("provider preparation", () => {
@@ -663,18 +712,28 @@ describe("provider preparation", () => {
     const source = fragment("91-extension-runtime.js");
     const body = source.slice(source.indexOf("  const codexPlusAppServerModuleHints"),
       source.indexOf("  /** 把 append")).replaceAll("await import(url)", "await importModule(url)");
+    const menu = fragment("20-menu.js");
+    const modulesWithSource = new Function(`${menu.slice(menu.indexOf("  function codexRspackModulesWithSource("),
+      menu.indexOf("  // RPC stub"))}\nreturn codexRspackModulesWithSource;`)();
     const atom = {};
     const manager = { forHost: (hostId: string) => ({ hostId }) };
+    // getter 函数导出（26.1201 的 V(scope, hostId)）不能交给 scope.get，否则会被当成派生计算执行。
+    const getter = () => assert.fail("function exports must not be passed to scope.get");
+    const runtime = { m: { fixture: function () {
+      throw new Error("AppServerManager RPC is unavailable for hostId: .forHost(");
+    } }, c: { fixture: { exports: { getter, atom } } } };
     const discover = new Function("codexPlusFindAppScope", "document", "importModule",
       "loadOptionalCodexAppModule", "codexAppAssetCandidateUrls", "sendCodexPlusDiagnostic",
+      "codexRspackRuntime", "codexRspackModulesWithSource",
       `let codexPlusManagerAtom = null; ${body}\nreturn codexPlusAppServerClient;`)(
-      () => ({ get: (candidate: unknown) => candidate === atom ? manager : null }),
-      { scripts: [{ src: "https://fixture/assets/123.abc123.js" }] },
-      async () => ({ __webpack_require__: { m: { fixture: function () {
-        throw new Error("AppServerManager RPC is unavailable for hostId: .forHost(");
-      } }, c: { fixture: { exports: { atom } } } } }),
+      () => ({ get: (candidate: unknown) => {
+        if (typeof candidate === "function") candidate();
+        return candidate === atom ? manager : null;
+      } }),
+      { scripts: [] },
+      async () => assert.fail("rspack chunks must resolve before scanning ESM assets"),
       () => { assert.fail("numeric chunks must resolve before the legacy fallback"); },
-      () => [], () => {});
+      () => [], () => {}, async () => runtime, modulesWithSource);
     assert.deepEqual(await discover("local"), { hostId: "local" });
   });
 
@@ -739,5 +798,18 @@ describe("provider preparation", () => {
       getElementById: () => null,
     });
     assert.equal(findSibling(), siblingScope);
+
+    // 5. 新版首屏只有 Context，尚无使用 scope 的 hook；不要误认其他模块的 scope。
+    const otherScope = { ...memoScope, scope: { __scopeBrand: "ThreadScope" } };
+    const providedScope = { get: () => null, scope: { __scopeBrand: "AppScope" } };
+    for (const fiber of [
+      { memoizedProps: { value: providedScope } },
+      { dependencies: { firstContext: { memoizedValue: otherScope, next: { memoizedValue: providedScope } } } },
+    ]) {
+      const findContext = buildFinder({ querySelectorAll: () => [], getElementById: () => null }, {
+        __codexRoot: { _internalRoot: { current: { memoizedState: { memoizedState: [otherScope] }, child: fiber } } },
+      });
+      assert.equal(findContext(), providedScope);
+    }
   });
 });

@@ -278,6 +278,8 @@ codexPlus.extension((ctx) => {
   ```
 
   它挂在 app-server 客户端的 sendRequest 补丁上，覆盖范围与该补丁一致；`send` 抛错会原样抛给 Codex，包装时自己兜住。
+  **只在旧版 Codex 上有效**：Codex 26.1201 起请求在宿主进程里发出、不经过页面，这条链不会被调用，
+  第三方拓展在新版上注册它会在脚本状态里记一条错误；新版只能用 `codex/request` 改参数，拿不到返回值。
 - 这几项都直接面向 Codex 的内部协议，字段随 Codex 版本可能变化，拓展要容错。
 
 ### 步骤准入与模型请求
@@ -448,6 +450,28 @@ export default (body) => ({ ...body, instructions: `${body.instructions ?? ""}\n
 - 只对经 Codex++ 本地代理 / 网关发出的请求生效（中转、聚合、网关模式）；官方直连不经过 Codex++，不受影响。
 - 只有存在启用中的网关中间件时才会为每个请求起一个 Node 进程；任何中间件出错或超时都会保留原请求并记诊断日志。
 - 中间件能看到完整的请求内容（含对话），以你的用户权限运行。只启用你信任的拓展。
+
+#### 网关拓展开发者模式（可选）
+
+在管理器「本地服务 → 服务与接入 → 请求避震」下，确认风险后开启「网关拓展开发者模式」。默认关闭。授权仅保存在本机，适用于当前和以后启用的所有 `gateway.request` 拓展。关闭后从下一次请求起恢复原策略。已开始的请求继续使用原先的限制。
+
+开启后，只有 `stage: "request"`（默认段）能调用 `context.limitRequest`。使用可选链可兼容旧版和未授权的环境。
+
+```js
+export default (body, context) => {
+  if (context.step.firstStep) {
+    context.limitRequest?.({ maxRetries: 1, openTimeoutMs: 45000, maxConcurrentOpens: 4 });
+  }
+  return null;
+};
+```
+
+- `maxRetries` 接受 0 到 20 的整数，限制这次代理调用的内置请求避震与 `gateway.error` 重发。0 表示禁止这两类重试。用户关闭的请求避震不会被打开，用户已有的次数和等待预算仍生效。
+- `openTimeoutMs` 接受 100 到 600000 的整数。从请求中间件返回后开始计时，涵盖等待并发名额、建立上游请求、等待响应头、预读或整段缓冲以及期间的重试等待。超时会取消本地等待并返回 `extension_rejected`，上游可能已收到请求并计费。交给客户端转发后的流式读取仍用原空闲超时。
+- `maxConcurrentOpens` 接受 1 到 64 的整数。声明它的请求共享当前进程的并发名额，按正在建立连接的请求和新请求中最小的上限准入。交给客户端转发、失败、取消或超时即释放。达到上限时，设置了 `openTimeoutMs` 的请求最多排队到该时限，等待队列最多容纳 64 个请求。未设置时限或队列已满则本地拒绝，不请求上游。未声明并发上限的请求不参与排队。
+- 三项都可省略。多次声明或多个中间件同时声明时，每项取最小有效值。无效值、未知字段以及抛错或超时的中间件所作的声明会被忽略。不要把限制放进返回的模型请求体。
+- 范围是执行请求中间件的这次协议代理调用。网关切换候选、另一跳代理、协议兼容重发、客户端自行重试各有自己的规则。要在发送前拒绝当前请求，仍可返回 `{ reject: "原因" }`。
+- 这个接口不提供额外的请求、凭据、配置写入或绕过限流的能力。Node 中间件仍以当前用户的系统权限运行，开发者模式不会隔离不受信任的代码。
 
 #### 段、顺序与关掉内置环节
 
@@ -815,7 +839,7 @@ Codex++ 自带的功能全部是内置拓展：管理器「Codex → 内置拓�
   子选项（删除不再确认、建议直接发送、重试间隔、对话宽度……）作为所属内置拓展的参数，开关打开后在它下面显示。
 - 「启用内置拓展」总开关关闭时暂停全部内置拓展；「独立模式」里的补丁不受它控制。
 - 页面里跑的内置拓展每个都只是一个 `apply(ctx)`，只用公开的 ctx 接口：多开身份提示挂在 `overlay` 插槽给的容器里，
-  侧聊保存挂在 `codex/exchange` 中间件上，
+  侧聊保存在旧版挂在 `codex/exchange` 中间件上（新版请求不经过页面，改在旁支标签出现时补采），
   粘贴修复的监听经 `ctx.listen` 挂上；Codex 重建界面后要补回去的（语音听写、轮次回退、梦皮、会话 ID 角标、
   滚动位置恢复、对话宽度、已删会话的行过滤……）经 `ctx.onScan` 登记扫描步骤；跟着设置走的订阅 `settings/loaded`、`settings/changed`。
   它们的共同写法是「装上时对齐一次、卸下时再对齐一次（这时功能读到的已是停用，自己撤下）」，第三方顶替时照抄即可。
@@ -975,9 +999,9 @@ codexPlus.extension({ inject: ["metrics"], apply(ctx) { ctx.metrics.record("open
   `effectiveWindow` 是按模型可用比例计算的 token 数，可用于用量展示；目录未给比例时显示配置窗口。
 - `set(threadId, model, tokens)` 只允许写当前本机会话所选模型。无固定上限的受管目录接受 8,000 至 2,000,000 的整数
   token 数，传 `null` 恢复默认。仍声明 `max_context_window` 固定上限的旧目录不支持写入，不尝试绕过原生上限。
-  不更改供应商配置或其它会话。返回 `{ status: "applied" }` 表示已恢复会话，`"unchanged"` 表示无需恢复，
-  `"deferred"` 表示正在回复或尚无历史，将在后续发送前应用。不可用或恢复失败时拒绝 Promise，并撤回本次覆盖变更。
-  临时会话不支持写入。
+  不更改供应商配置或其它会话。返回 `{ status: "deferred" }` 表示已保存，`read()` 立即返回新值，
+  当前轮次不变。下一次真正开始新轮次前才校验原生模型并应用；不支持自定义窗口的临时会话或原生恢复失败时，
+  会拒绝发送以免沿用旧配置，并保留已保存的设置以便重试或恢复默认。
 - `ctx.on("sessionContext/changed", handler)` 在目录变化、保存或重置时通知拓展重读。切换模型后应重新读取所选模型。
 - 覆盖保存在当前 Codex 页面配置的 `localStorage` 中，按会话 ID 和完整模型 ID 隔离，随该页面配置保留，不同步到其他设备。
   恢复默认时删除对应项；从最后一次保存起保留 90 天，使用会话不会自动续期。到期后回到供应商默认窗口，再次保存可续期。
@@ -1414,7 +1438,9 @@ try {
 | `navLabel` | 图标栏入口的标签，默认取 `title` |
 | `order` | 多个入口之间的排序 |
 
-页面外壳复用内置页面的骨架，所以自动获得：缩放跟随、深浅色主题、图标栏选中态同步、原生选中态压制、窗口 resize 跟随。
+页面外壳复用内置页面的骨架，所以自动获得：缩放跟随、深浅色主题、图标栏选中态同步、原生选中态压制、窗口 resize 跟随。在支持原生路由的新外壳中，还可使用 Codex 的返回、前进按钮；`close()` 返回上一页。
+
+整页内容只渲染在 `container` 中，不要另建挂在 `body` 上的全屏遮罩，也不要通过全局高 `z-index` 覆盖原生侧栏和其他拓展的浮层。
 
 > 为什么自动配入口：内置的三个页面（Codex++ / 拓展 / 推荐内容）都是「图标栏入口 + 整页」的形态。第三方沿用同一种形态，用户才不会去弹窗里找入口。
 
@@ -1483,6 +1509,7 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 | `/thread-usage-history` | 读会话用量历史 |
 | `/usage/history` | 读本机用量历史（要先在设置里开启用量历史，没开时返回 `{ status: "unavailable" }`） |
 | `/usage/executions` | 分页、搜索已采集的工具、Skill/MCP 元数据及时间轴，不返回输入输出正文；需要开启本机用量历史。 |
+| `/usage/execution-detail` | 按工具列表中的一次调用回读本机日志里的输入、输出和内嵌图片；由「本机用量历史」授权。 |
 | `/usage/archive` | 用量历史的封存接口，给按日固定 schema 的消费者用；写入只影响它自己的独立数据库（同样要求开启用量历史） |
 | `/archived-thread` | 读归档会话 |
 | `/export-markdown` | 导出 Markdown |
@@ -1505,7 +1532,18 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 
 `/usage/history` 的 `days[].breakdowns[]` 中，`usage` 与 `recordCount` 仍统计整组。当 `usage.cachedKnown` 为 `false` 且组内有缓存已知的记录时，`priceableUsage` 单列这些记录的 `inputTokens`、`cachedInputTokens` 和 `outputTokens`，供估算部分费用。明确的零缓存属于已知；字段缺失则不计价。不要将子集加到 `usage`，也不要把部分费用当作完整费用。整组缓存均已知或均未知时，不返回该字段。
 
-`/usage/executions` 接收毫秒时间范围 `[startAt,endAt)`，可传 `scopeSessionId`、`limit`（1 至 200，默认 50）、`kind`（`tool`、`skill`、`mcp`）、`search` 和 `includeActivitySummary`。结果含 `items`、`summary`、`coverage`、`revision` 和 `nextCursor`；搜索仅影响分页与 `summary.matched`。后续页传回同一查询的版本和游标，遇到 `stale` 重读第一页。普通工具名称列表覆盖最近 7 天，更早调用仍计入最近 60 个本地日期的已采集总数；Skill/MCP 列表及时间轴覆盖这个计数范围。`classificationComplete: false` 时计数仅为已采集下限，`null` 不代表零。工具原文及图片读取不属于此接口。
+`/usage/history` 的 `scan` 字段描述索引状态，详见 [docs/usage-history.md](docs/usage-history.md)：
+
+- `scan.retentionDays`：逐笔明细的保留设置（本地日期数，默认 60，可通过 `usageHistoryPreciseDays` 调为 1 至 365）。
+- `scan.preciseFrom`：已提交的逐笔保留边界；尚未提交时为 `null`。保留期不等于覆盖范围，查询完整性以 `coverage` 为准。
+- `scan.storageBlocked`：写入受限（长读取阻止 WAL 回收或磁盘写入失败）时提示；此时保留最后已提交的快照，下一轮从原游标续读。
+- `scan.sourceIssues`：来源发现和摄取问题的汇总，不等于旧扫描器的坏记录条数。
+
+`/usage/executions` 接收毫秒时间范围 `[startAt,endAt)`，可传 `scopeSessionId`、`limit`（1 至 200，默认 50）、`kind`（`tool`、`skill`、`mcp`）、`search` 和 `includeActivitySummary`。结果含 `items`、`summary`、`coverage`、`revision` 和 `nextCursor`；搜索仅影响分页与 `summary.matched`。后续页传回同一查询的版本和游标，遇到 `stale` 重读第一页。普通工具名称列表覆盖最近 7 天，更早调用仍计入已采集总数；Skill/MCP 列表及时间轴遵循逐笔保留期（默认 60 个本地日期）。`classificationComplete: false` 时计数仅为已采集下限，`null` 不代表零。工具原文及图片读取不属于此接口。
+
+`/usage/execution-detail` 只接受工具列表中的 `{ sessionId, id, revision }`，须有启用中的拓展在清单里声明该路由。「设置 → 拓展权限 → 本机用量历史」包含原文授权，无单独开关。这是全局授权，不隔离同页脚本，终端输出、文件原文和图片不做脱敏。撤回后不再返回新原文。返回 `detail.input`、按日志顺序的 `detail.output` 数组和已确认的 `detail.durationMs`。`partial` 表示输出尚未完成或受单次读取预算限制；`stale` 时重查工具列表；原文超过 24 小时返回 `not_found`，不影响列表或用量统计，也不删除原会话。日志没有原文时不会重建。
+
+日志中已有的图片仍在原输出结构中，例如 Responses 内容块的 `image_url` 或 MCP 图片内容块的 `mimeType` / `data`。消费方可从这些字段读取内嵌栅格数据用于预览，避免把正文作为 HTML，也不要把外部 URL、任意文件路径或 SVG 当作可直接预览的数据。接口不访问图片路径、不下载 URL，也不在索引中保存正文或图片。
 
 `items[].status` 区分 `pending`、`running`、`completed`、`success`、`failed` 与 `unknown`；`completed` 只表示收到完成回执，不能当作成功。`items[].durationMs` 只在匹配到完成回执时返回，从调用时间起算，缺失为 `null`。
 

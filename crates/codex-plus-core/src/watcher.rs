@@ -9,12 +9,103 @@ pub use crate::windows_integration::WindowsProcessInfo;
 #[cfg(any(windows, test))]
 mod windows_main_stop;
 #[cfg(windows)]
+pub(crate) use windows_main_stop::{request_takeover_close, session_candidates};
+#[cfg(windows)]
 pub use windows_main_stop::{
     check_windows_main_codex_stop_context,
     stop_windows_main_codex_processes_and_wait,
     stop_windows_main_codex_processes_excluding_and_wait,
     stop_windows_main_codex_processes_with_args_and_wait,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessSnapshotEntry {
+    pub process_id: u32,
+    pub executable: String,
+}
+
+/// 独立于桌面实例探测：保留 CLI 和边车，快照不完整时返回错误。
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub fn checked_process_snapshot() -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
+    #[cfg(windows)]
+    let entries = crate::windows_integration::checked_process_snapshot()?;
+    #[cfg(target_os = "linux")]
+    check_linux_proc_visibility(&std::fs::read_to_string("/proc/self/mountinfo")?)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let entries = {
+        let output = Command::new("/bin/ps")
+            .args(["-ww", "-axo", "pid=,comm="])
+            .env_clear()
+            .env("LC_ALL", "C")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success() && output.stderr.is_empty(),
+            "ps did not return a complete process snapshot: {}",
+            output.status
+        );
+        let text = std::str::from_utf8(&output.stdout)?;
+        text.lines()
+            .map(|line| {
+                let (pid, executable) = line
+                    .trim_start()
+                    .split_once(char::is_whitespace)
+                    .ok_or_else(|| anyhow::anyhow!("invalid process snapshot row"))?;
+                Ok((pid.parse()?, executable.trim().to_owned()))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?
+    };
+
+    anyhow::ensure!(
+        entries.iter().any(|(pid, _)| *pid == std::process::id())
+            && entries.iter().all(|(_, name)| !name.is_empty()),
+        "incomplete process snapshot"
+    );
+    Ok(entries
+        .into_iter()
+        .map(|(process_id, executable)| ProcessSnapshotEntry {
+            process_id,
+            executable,
+        })
+        .collect())
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub fn checked_process_snapshot() -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
+    anyhow::bail!("process snapshots are unsupported on this platform")
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn check_linux_proc_visibility(mounts: &str) -> anyhow::Result<()> {
+    // ps can exit successfully on hidepid while omitting other users' processes.
+    let mut proc_mounts = 0;
+    for line in mounts.lines() {
+        let (mount, filesystem) = line
+            .split_once(" - ")
+            .ok_or_else(|| anyhow::anyhow!("invalid mountinfo row"))?;
+        let mut fields = mount.split_whitespace().skip(3);
+        let root = fields.next();
+        if fields.next() != Some("/proc") {
+            continue;
+        }
+        let mut filesystem = filesystem.split_whitespace();
+        anyhow::ensure!(
+            root == Some("/") && filesystem.next() == Some("proc"),
+            "unverified proc mount"
+        );
+        let options = filesystem
+            .nth(1)
+            .ok_or_else(|| anyhow::anyhow!("missing proc mount options"))?;
+        anyhow::ensure!(
+            options.split(',').all(|opt| opt
+                .strip_prefix("hidepid=")
+                .is_none_or(|mode| matches!(mode, "0" | "off"))),
+            "proc mount hides processes"
+        );
+        proc_mounts += 1;
+    }
+    anyhow::ensure!(proc_mounts == 1, "ambiguous or missing proc mount");
+    Ok(())
+}
 
 pub const WATCHER_INTERVAL_SECONDS: f64 = 3.0;
 pub const CDP_PROBE_TIMEOUT_SECONDS: f64 = 0.5;
@@ -1334,10 +1425,9 @@ pub fn uninstall_watcher() -> anyhow::Result<()> {
 
 #[cfg(windows)]
 pub fn find_codex_processes() -> Vec<u32> {
-    let processes: Vec<_> = crate::windows_integration::enumerate_processes()
-        .into_iter()
-        .filter(|process| crate::app_paths::is_supported_app_executable_name(&process.exe_file))
-        .collect();
+    let processes = crate::windows_integration::enumerate_processes_matching(
+        crate::app_paths::is_supported_app_executable_name,
+    );
     find_codex_processes_from_snapshot(&processes)
 }
 

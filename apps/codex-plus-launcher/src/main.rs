@@ -203,6 +203,8 @@ enum RuntimeCommand {
 
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Windows 默认线程栈仅 1 MiB，异步启动/协议代理状态机在深层嵌套下容易栈溢出；统一加大到 8 MiB。
+const RUNTIME_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 struct EmbeddedSession {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -240,8 +242,10 @@ impl EmbeddedSession {
         let (done, finished) = tokio::sync::oneshot::channel();
         let thread = std::thread::Builder::new()
             .name("codex-plus-session".into())
+            .stack_size(RUNTIME_THREAD_STACK_SIZE)
             .spawn(move || {
                 match tokio::runtime::Builder::new_current_thread()
+                    .thread_stack_size(RUNTIME_THREAD_STACK_SIZE)
                     .enable_all()
                     .build()
                 {
@@ -324,8 +328,10 @@ impl RuntimeWorker {
         let (ready, initialized) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("codex-plus-runtime".into())
+            .stack_size(RUNTIME_THREAD_STACK_SIZE)
             .spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .thread_stack_size(RUNTIME_THREAD_STACK_SIZE)
                     .enable_all()
                     .build()
                 {
@@ -458,7 +464,7 @@ pub fn start_with_receipt(options: LaunchOptions) -> Result<LaunchReceipt> {
 
 /// 只恢复已有 Codex 的后台服务。调试端点不存在时不启动或重启官方应用。
 pub fn resume_if_running(options: LaunchOptions) -> Result<bool> {
-    if !codex_plus_core::cdp::endpoint_available_with_timeout(
+    if !codex_plus_core::cdp::wait_for_existing_app_target(
         options.debug_port,
         std::time::Duration::from_secs(3),
     ) {
@@ -1128,6 +1134,11 @@ async fn activate_existing_codex_app(options: &LaunchOptions) -> anyhow::Result<
     // 于是「切换登录方式后 model_provider 没跟着切换」「历史会话没被自动修复」，
     // 只有管理工具的「重启」才生效（issue #2080）。失败不阻断激活，只记日志。
     run_activation_provider_sync(&hooks, &settings).await;
+    codex_plus_core::launcher::ensure_chatgpt_compat_reconciled(
+        &codex_plus_core::relay_config::default_codex_home_dir(),
+        &settings,
+    )
+    .await;
     if let Err(error) = codex_plus_core::relay_config::ensure_managed_session_provider_in_home(
         &codex_plus_core::relay_config::default_codex_home_dir(),
         &settings,
@@ -1162,6 +1173,12 @@ async fn activate_existing_codex_app(options: &LaunchOptions) -> anyhow::Result<
             json!({"message": error.to_string(), "phase": "activate_existing"}),
         );
     }
+    #[cfg(windows)]
+    let process_ids = activation_process_ids(
+        &launch_result,
+        codex_plus_core::watcher::find_codex_processes_for_debug_port,
+    );
+    #[cfg(not(windows))]
     let process_ids = codex_plus_core::watcher::find_codex_processes();
     #[cfg(windows)]
     let activated = process_ids
@@ -1187,6 +1204,20 @@ async fn activate_existing_codex_app(options: &LaunchOptions) -> anyhow::Result<
         }),
     );
     launch_result.map(|_| ())
+}
+
+// 包上下文可能改选端口。失败或端口不明确时不能把其他实例的窗口翻到前台。
+#[cfg(any(windows, test))]
+fn activation_process_ids(
+    launch: &Result<codex_plus_core::launcher::CodexLaunch>,
+    find_for_port: impl FnOnce(u16) -> Vec<u32>,
+) -> Vec<u32> {
+    launch
+        .as_ref()
+        .ok()
+        .and_then(|launch| launch.debug_port())
+        .map(find_for_port)
+        .unwrap_or_default()
 }
 
 fn should_finalize_pending_remote_control_recovery(
@@ -1516,7 +1547,7 @@ impl LaunchHooks for LauncherHooks {
     ) -> anyhow::Result<codex_plus_core::launcher::CodexLaunch> {
         if self.attach_only {
             anyhow::ensure!(
-                codex_plus_core::cdp::endpoint_available_with_timeout(
+                codex_plus_core::cdp::wait_for_existing_app_target(
                     debug_port,
                     std::time::Duration::from_secs(3),
                 ),
@@ -1565,7 +1596,7 @@ impl LaunchHooks for LauncherHooks {
         helper_port: u16,
         ctx: BridgeContext,
     ) -> anyhow::Result<()> {
-        try_inject_with_context(debug_port, helper_port, ctx, self.runtime.clone()).await
+        try_inject_with_context(debug_port, helper_port, ctx).await
     }
 
     async fn inject(&self, debug_port: u16, helper_port: u16) -> anyhow::Result<()> {
@@ -1622,13 +1653,11 @@ impl LaunchHooks for LauncherHooks {
 
     async fn start_bridge_watchdog(&self, debug_port: u16, helper_port: u16) -> anyhow::Result<()> {
         let ctx = self.watchdog_bridge_context()?;
-        let runtime = self.runtime.clone();
         let reinjector: BridgeReinjector = Arc::new(move || {
-            let ctx = ctx.clone();
-            let runtime = runtime.clone();
-            Box::pin(
-                async move { inject_with_context(debug_port, helper_port, ctx, runtime).await },
-            )
+            Box::pin(run_watchdog_injection(
+                try_inject_with_context(debug_port, helper_port, ctx.clone()),
+                Duration::from_secs(30),
+            ))
         });
         self.core.set_bridge_reinjector(reinjector).await;
         self.core
@@ -1645,7 +1674,20 @@ impl LaunchHooks for LauncherHooks {
         launch: &codex_plus_core::launcher::CodexLaunch,
         debug_port: u16,
     ) -> anyhow::Result<()> {
-        let result = self.core.wait_for_codex_exit(launch, debug_port).await;
+        self.wait_for_codex_exit_outcome(launch, debug_port)
+            .await
+            .map(|_| ())
+    }
+
+    async fn wait_for_codex_exit_outcome(
+        &self,
+        launch: &codex_plus_core::launcher::CodexLaunch,
+        debug_port: u16,
+    ) -> anyhow::Result<codex_plus_core::launcher::CodexExitKind> {
+        let result = self
+            .core
+            .wait_for_codex_exit_outcome(launch, debug_port)
+            .await;
         if let Some(state) = &self.session_state {
             mark_session_closing(state);
         }
@@ -1696,12 +1738,14 @@ impl BridgeDataService for LauncherDataService {
         session.require_local_delete()?;
         let db_paths = self.candidate_db_paths();
         let backup_store = codex_plus_data::BackupStore::new(self.backup_dir.clone());
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
         tokio::task::spawn_blocking(move || {
+            // 数据层入口持有共享生命周期锁，覆盖备份、删除以及索引回退。
             codex_plus_data::delete_local_from_paths(
                 db_paths,
                 backup_store,
                 &session,
-                Some(&codex_plus_core::codex_sqlite::default_codex_home_dir()),
+                Some(&home),
             )
         })
         .await
@@ -1710,6 +1754,7 @@ impl BridgeDataService for LauncherDataService {
 
     async fn undo(&self, undo_token: String) -> anyhow::Result<DeleteResult> {
         let adapter = self.storage_adapter();
+        // 同一个数据层入口持锁并在写入前登记所有备份的恢复保护。
         tokio::task::spawn_blocking(move || adapter.undo(&undo_token))
             .await
             .map_err(|error| anyhow::anyhow!("undo task failed: {error}"))
@@ -1804,6 +1849,20 @@ impl BridgeDataService for LauncherDataService {
         .map_err(|error| anyhow::anyhow!("usage executions task failed: {error}"))
     }
 
+    async fn usage_execution_detail(&self, query: Value) -> anyhow::Result<Value> {
+        static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let Ok(permit) = READS.try_acquire() else {
+            return Ok(json!({"status":"unavailable","reason":"busy","message":"工具详情正在读取，请稍后重试"}));
+        };
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            codex_plus_data::usage_history::query_execution_detail(&home, &query)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("usage execution detail task failed: {error}"))
+    }
+
     async fn usage_archive(&self, request: Value) -> anyhow::Result<Value> {
         let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
         let settings = codex_plus_core::paths::default_settings_path();
@@ -1825,6 +1884,13 @@ impl BridgeDataService for LauncherDataService {
     }
 
     async fn clear_usage_history(&self) {
+        let _ = tokio::task::spawn_blocking(|| {
+            let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+            codex_plus_data::usage_history::clear_query_cache(&home);
+        }).await;
+    }
+
+    async fn disable_usage_history(&self) {
         let _ = tokio::task::spawn_blocking(clear_usage_history).await;
     }
 
@@ -1962,9 +2028,18 @@ impl LauncherDataService {
     }
 }
 
+// 多个窗口共用运行时。脚本和捕获请求必须回到发出请求的桥接连接，
+// 不能让下一次注入（包括失败或超时的尝试）覆盖旧窗口的地址。
+tokio::task_local! {
+    static REQUEST_WEBSOCKET: Arc<str>;
+}
+
+fn request_websocket() -> Result<Arc<str>> {
+    REQUEST_WEBSOCKET.try_with(Arc::clone).context("Codex 页面尚未连接")
+}
+
 struct LauncherRuntimeService {
     debug_port: Mutex<u16>,
-    websocket_url: Mutex<Option<String>>,
     user_scripts: UserScriptManager,
 }
 
@@ -1972,7 +2047,6 @@ impl LauncherRuntimeService {
     fn new(debug_port: u16, user_scripts: UserScriptManager) -> Self {
         Self {
             debug_port: Mutex::new(debug_port),
-            websocket_url: Mutex::new(None),
             user_scripts,
         }
     }
@@ -1980,14 +2054,14 @@ impl LauncherRuntimeService {
     fn set_debug_port(&self, debug_port: u16) {
         *self.debug_port.lock().unwrap() = debug_port;
     }
-
-    fn set_websocket_url(&self, websocket_url: &str) {
-        *self.websocket_url.lock().unwrap() = Some(websocket_url.to_string());
-    }
 }
 
 #[async_trait::async_trait]
 impl BridgeRuntimeService for LauncherRuntimeService {
+    fn user_script_manager(&self) -> anyhow::Result<&UserScriptManager> {
+        Ok(&self.user_scripts)
+    }
+
     async fn user_script_inventory(&self) -> anyhow::Result<Value> {
         self.user_scripts.inventory()
     }
@@ -2000,43 +2074,13 @@ impl BridgeRuntimeService for LauncherRuntimeService {
             .inventory_with_runtime_status(payload.get("runtime_status"))
     }
 
-    async fn set_user_scripts_enabled(&self, enabled: bool) -> anyhow::Result<Value> {
-        self.user_scripts.set_global_enabled(enabled)?;
-        self.user_scripts.inventory()
-    }
-
-    async fn set_user_script_enabled(&self, key: String, enabled: bool) -> anyhow::Result<Value> {
-        let result = self.user_scripts.set_script_enabled(&key, enabled);
-        // 与管理器一致：拓展带的钩子 / Codex 资产跟着启停写回 Codex 配置。
-        codex_plus_core::extension_hooks::sync_default(&self.user_scripts);
-        result?;
-        self.user_scripts.inventory()
-    }
-
-    async fn delete_user_script(&self, key: String) -> anyhow::Result<Value> {
-        let result = self.user_scripts.delete_user_script(&key);
-        codex_plus_core::extension_hooks::sync_default(&self.user_scripts);
-        result?;
-        self.user_scripts.inventory()
-    }
-
     async fn load_user_scripts(&self) -> anyhow::Result<Value> {
-        let websocket_url = self
-            .websocket_url
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("Codex 页面尚未连接"))?;
+        let websocket_url = request_websocket()?;
         codex_plus_core::user_scripts::load_scripts_at(&websocket_url, &self.user_scripts).await
     }
 
     async fn reload_user_scripts(&self) -> anyhow::Result<Value> {
-        let websocket_url = self
-            .websocket_url
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("Codex 页面尚未连接"))?;
+        let websocket_url = request_websocket()?;
         codex_plus_core::user_scripts::reload_scripts_at(&websocket_url, &self.user_scripts).await
     }
 
@@ -2051,12 +2095,7 @@ impl BridgeRuntimeService for LauncherRuntimeService {
     }
 
     async fn request_app_server_client_capture(&self) -> anyhow::Result<Value> {
-        let websocket_url = self
-            .websocket_url
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("Codex 页面尚未连接"))?;
+        let websocket_url = request_websocket()?;
         let started = codex_plus_core::bridge::request_app_server_client_capture(&websocket_url);
         Ok(serde_json::json!({ "status": "ok", "started": started }))
     }
@@ -2138,24 +2177,14 @@ impl BridgeRuntimeService for LauncherRuntimeService {
     }
 }
 
-async fn inject_with_context(
-    debug_port: u16,
-    helper_port: u16,
-    ctx: BridgeContext,
-    runtime: Arc<LauncherRuntimeService>,
-) -> anyhow::Result<()> {
-    let mut last_error = None;
-    for _ in 0..20 {
-        match try_inject_with_context(debug_port, helper_port, ctx.clone(), runtime.clone()).await {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                last_error = Some(error);
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
-        }
-    }
-
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Codex injection failed")))
+// 和首次注入一样只跑一轮。重试前由 watchdog 重新探测实例、桥接健康和退避时间。
+async fn run_watchdog_injection(
+    attempt: impl Future<Output = Result<()>>,
+    budget: Duration,
+) -> Result<()> {
+    tokio::time::timeout(budget, attempt)
+        .await
+        .with_context(|| format!("桥接重注入超时（{} 秒）", budget.as_secs_f32()))?
 }
 
 fn remote_control_recovery_is_superseded_by_openai(
@@ -2171,7 +2200,6 @@ async fn try_inject_with_context(
     debug_port: u16,
     helper_port: u16,
     ctx: BridgeContext,
-    runtime: Arc<LauncherRuntimeService>,
 ) -> anyhow::Result<()> {
     let targets = codex_plus_core::cdp::list_targets(debug_port).await?;
     let target = codex_plus_core::cdp::pick_injectable_codex_page_target(&targets)?;
@@ -2179,19 +2207,20 @@ async fn try_inject_with_context(
         .web_socket_debugger_url
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("selected CDP target has no websocket URL"))?;
-    runtime.set_websocket_url(websocket_url);
+    let renderer = Arc::<str>::from(websocket_url);
     // 页面脚本与拓展的 preload 和 core 的注入共用一份（被顶替的内置功能在里面按「关」处理），
     // 再加上本启动器才有的用户脚本启动器。
     let mut new_document_scripts = codex_plus_core::launcher::injection_document_scripts(helper_port);
     new_document_scripts.push(codex_plus_core::user_scripts::BOOTSTRAP_SCRIPT.to_string());
+    let ctx = ctx.with_helper_port(helper_port);
     codex_plus_core::bridge::install_bridge(
         websocket_url,
         codex_plus_core::bridge::BRIDGE_BINDING_NAME,
         Arc::new(move |path, payload| {
             let ctx = ctx.clone();
-            Box::pin(async move {
+            Box::pin(REQUEST_WEBSOCKET.scope(renderer.clone(), async move {
                 Ok(codex_plus_core::routes::handle_bridge_request(ctx, &path, payload).await)
-            })
+            }))
         }),
         &new_document_scripts,
     )
@@ -2238,6 +2267,15 @@ fn default_user_script_manager() -> UserScriptManager {
     // 目录算法统一在 core，管理器、本地代理、钩子分发共用同一份。
     codex_plus_core::user_scripts::default_user_script_manager()
 }
+
+#[cfg(test)]
+mod idle_bridge;
+
+#[cfg(test)]
+mod usage_history_bridge;
+
+#[cfg(all(test, target_os = "macos"))]
+mod isolated_injection;
 
 #[cfg(test)]
 mod tests {
@@ -3286,6 +3324,31 @@ mod tests {
     }
 
     #[test]
+    fn activation_only_looks_up_the_successful_launch_port() {
+        let packaged = |arguments: &str| {
+            Ok(codex_plus_core::launcher::CodexLaunch::PackagedActivation {
+                app_user_model_id: "fixture".into(),
+                arguments: arguments.into(),
+                process_id: None,
+            })
+        };
+        let launch = packaged("--remote-debugging-port=59651");
+        let ids = activation_process_ids(&launch, |port| {
+            assert_eq!(port, 59651);
+            vec![42]
+        });
+        assert_eq!(ids, vec![42]);
+        for unavailable in [
+            Err(anyhow::anyhow!("launch failed")),
+            packaged(""),
+            packaged("--remote-debugging-port=9229 --remote-debugging-port=59651"),
+        ] {
+            let ids = activation_process_ids(&unavailable, |_| panic!("unrelated process lookup"));
+            assert!(ids.is_empty());
+        }
+    }
+
+    #[test]
     fn existing_launcher_path_reuses_the_primary_launcher_runtime() {
         let source = include_str!("main.rs");
         let start = source
@@ -3441,7 +3504,7 @@ mod tests {
         assert!(source.contains("async fn start_bridge_watchdog"));
         assert!(source.contains("self.watchdog_bridge_context()?"));
         assert!(source.contains("set_bridge_reinjector(reinjector)"));
-        assert!(source.contains("inject_with_context(debug_port, helper_port, ctx, runtime)"));
+        assert!(source.contains("try_inject_with_context(debug_port, helper_port, ctx.clone())"));
         assert!(source.contains("async fn ensure_active_protocol_proxy_config"));
         assert!(
             compact_source
@@ -3468,6 +3531,32 @@ mod tests {
         };
         // 后台恢复不访问 CDP，因此相同的不可用端点也应成功跳过。
         hooks.apply_native_module_patches_on_launch(0).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_renderer_requests_keep_their_own_websocket_across_awaits() {
+        let request = |url: &'static str| {
+            REQUEST_WEBSOCKET.scope(Arc::from(url), async move {
+                tokio::task::yield_now().await;
+                request_websocket().unwrap()
+            })
+        };
+        let (first, second) = tokio::join!(request("window-a"), request("window-b"));
+        assert_eq!(&*first, "window-a");
+        assert_eq!(&*second, "window-b");
+        assert!(request_websocket().is_err());
+    }
+
+    #[tokio::test]
+    async fn watchdog_returns_command_errors_and_bounds_a_stalled_attempt() {
+        let failed = async { anyhow::bail!("Runtime.evaluate timed out") };
+        let error = run_watchdog_injection(failed, Duration::from_secs(30)).await.unwrap_err();
+        assert_eq!(error.to_string(), "Runtime.evaluate timed out");
+
+        let error = run_watchdog_injection(std::future::pending(), Duration::from_millis(1))
+            .await
+            .unwrap_err();
+        assert!(error.is::<tokio::time::error::Elapsed>());
     }
 
     #[tokio::test]

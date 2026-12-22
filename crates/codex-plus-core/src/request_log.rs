@@ -1,6 +1,6 @@
 //! 请求日志：按请求记录代理转发的状态、模型、重试、token 用量与缓存命中。
 //!
-//! 存储为 `<state dir>/request-log.jsonl`，只保留最近的若干条（追加时按大小裁剪），
+//! 存储为 `<state dir>/request-log.jsonl`；证据采集开启时，提交后再按大小裁剪。
 //! 管理器「请求日志」页通过 Tauri 命令读取。日志里不保存提示词/回复正文，
 //! 只保存模型名、token 计数和错误摘要，避免把会话内容写进明文日志。
 
@@ -9,7 +9,7 @@ use serde_json::Value;
 #[path = "request_log_context.rs"]
 mod context;
 pub use context::RequestContextSummary;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,18 +19,164 @@ pub const FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1: &str = "final-response-supplier-v
 /// 日志文件达到该大小后裁剪到约一半，避免无限增长。
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 const KEEP_LOG_BYTES: u64 = 1024 * 1024;
+// 采集库长时间不可写时的应急暂存，不是正常轮转或单次请求的限制。
+const MAX_CAPTURE_LOG_BYTES: u64 = 128 * 1024 * 1024;
 
 static ENTRY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static LOG_PATH_OVERRIDE: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
     std::sync::OnceLock::new();
+#[derive(Default, Deserialize, Serialize)]
+struct CapturePositions {
+    generation: u64,
+    identity: Option<(u64, u64)>,
+    committed: BTreeMap<u64, u64>,
+}
+
+impl CapturePositions {
+    fn load(path: &Path) -> std::io::Result<Self> {
+        let data = match std::fs::read(path.with_added_extension("captures")) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error),
+        };
+        let mut state: Self = serde_json::from_slice(&data)?;
+        // 每个槽位由采集器持锁到退出。进程异常退出后可重新取得锁，旧进度即失效。
+        for id in state.committed.keys().copied().collect::<Vec<_>>() {
+            let lease = open_log_lock(path, &format!("capture-{id}"))?;
+            match fs2::FileExt::try_lock_exclusive(&lease) {
+                Ok(()) => {
+                    // 探测取得的旧槽位可能马上在 new 中重用，不让派生进程的副本延长探测锁。
+                    fs2::FileExt::unlock(&lease)?;
+                    state.committed.remove(&id);
+                }
+                Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(state)
+    }
+
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        crate::settings::atomic_write(&path.with_added_extension("captures"), &serde_json::to_vec(self)?)
+            .map_err(std::io::Error::other)
+    }
+
+    fn invalidate(&mut self, path: &Path) -> std::io::Result<()> {
+        self.generation += 1;
+        for offset in self.committed.values_mut() {
+            *offset = 0;
+        }
+        self.save(path)
+    }
+}
+
+fn open_log_lock(path: &Path, suffix: &str) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(path.with_added_extension(suffix))
+}
+
+// 锁文件独立于会被原子替换的日志。固定先取进程内锁，再取路径锁。
+#[doc(hidden)]
+pub fn lock_request_log_file(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = open_log_lock(path, "lock")?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    Ok(lock)
+}
+
 static REQUEST_LOG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// 同进程读取器只在复制日志字节时持锁，解析应在释放锁后进行。
 #[doc(hidden)]
 pub fn lock_request_log() -> std::io::Result<std::sync::MutexGuard<'static, ()>> {
     REQUEST_LOG_WRITE_LOCK
         .lock()
         .map_err(|_| std::io::Error::other("request log lock poisoned"))
+}
+
+/// 采集器负责在证据提交后裁剪日志；轮转不能抢在采集器之前。
+#[doc(hidden)]
+pub struct RequestLogCapture {
+    path: PathBuf,
+    id: u64,
+    _lease: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for RequestLogCapture {
+    fn drop(&mut self) {
+        // 清晰结束采集器的租期。仅关闭本句柄会让 fork 时继承的副本继续持有 flock。
+        let _ = fs2::FileExt::unlock(&self._lease);
+    }
+}
+
+impl RequestLogCapture {
+    pub fn new(path: PathBuf) -> std::io::Result<Self> {
+        let _guard = lock_request_log()?;
+        let _lock = lock_request_log_file(&path)?;
+        let mut positions = CapturePositions::load(&path)?;
+        let id = (0..).find(|id| !positions.committed.contains_key(id)).unwrap();
+        let lease = open_log_lock(&path, &format!("capture-{id}"))?;
+        fs2::FileExt::try_lock_exclusive(&lease)?;
+        let capture = Self { path, id, _lease: lease };
+        positions.committed.insert(id, 0);
+        positions.save(&capture.path)?;
+        Ok(capture)
+    }
+
+    /// SQLite 提交后才更新可回收位置，按所有采集器已保存的前缀裁剪。
+    pub fn commit(&self, snapshot: &RequestLogSnapshot) -> std::io::Result<bool> {
+        use crate::codex_sqlite::opened_file_identity;
+        use std::io::{Read, Seek, SeekFrom};
+
+        let _guard = lock_request_log()?;
+        let _lock = lock_request_log_file(&self.path)?;
+        let mut positions = CapturePositions::load(&self.path)?;
+        if positions.generation != snapshot.generation {
+            return Ok(true);
+        }
+        let mut file = match std::fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        let len = file.metadata()?.len();
+        if len < snapshot.len || opened_file_identity(&file)? != snapshot.identity {
+            return Ok(true);
+        }
+        file.seek(SeekFrom::Start(snapshot.len - snapshot.anchor.len() as u64))?;
+        let mut anchor = vec![0; snapshot.anchor.len()];
+        file.read_exact(&mut anchor)?;
+        if anchor != snapshot.anchor {
+            return Ok(true);
+        }
+        // 同一路径可能已被外部轮转；旧文件的提交位置不能用于新文件。
+        if positions.identity != Some(snapshot.identity) {
+            positions.identity = Some(snapshot.identity);
+            for offset in positions.committed.values_mut() {
+                *offset = 0;
+            }
+        }
+        let offset = positions.committed.get_mut(&self.id)
+            .ok_or_else(|| std::io::Error::other("missing request log capture lease"))?;
+        *offset = (*offset).max(snapshot.len);
+        let committed = *positions.committed.values().min().expect("registered request log capture");
+        if committed > MAX_LOG_BYTES {
+            let mut start = committed.min(len.saturating_sub(KEEP_LOG_BYTES));
+            if len == snapshot.len {
+                start = start.min(len - snapshot.anchor.len() as u64);
+            }
+            if start > 0 {
+                positions.invalidate(&self.path)?;
+                trim_request_log(&self.path, file, start, None)?;
+            }
+        } else if snapshot.len > MAX_LOG_BYTES {
+            positions.save(&self.path)?;
+        }
+        // 若首批还在等其他采集器，不要每 250 ms 重放相同的 16 MiB。
+        Ok(len > snapshot.read_len && (snapshot.len <= MAX_LOG_BYTES || committed > MAX_LOG_BYTES))
+    }
 }
 
 /// 一次上游请求的 token 用量。
@@ -46,6 +192,9 @@ pub struct RequestUsage {
     pub cached_tokens_known: bool,
     #[serde(default)]
     pub reasoning_tokens: u64,
+    /// 上游实际返回的服务档位（如 `priority` / `default` / `flex`，#3065）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
 }
 
 impl RequestUsage {
@@ -102,6 +251,55 @@ pub struct RequestTrace {
     /// 每次自动重试前的失败尝试摘要。
     #[serde(default)]
     pub attempt_details: Vec<RequestAttemptDetail>,
+    /// 发往上游的 JSON 请求体字节数（未压缩，#3879）。只记数字。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body_bytes: Option<u64>,
+    /// 请求体里内联 base64 图片的张数（没有图片时为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_image_count: Option<u32>,
+    /// 内联图片 data URL 的总字节数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_image_bytes: Option<u64>,
+    /// 上游回 413 后是否用压小的请求体重发过；没有做过 413 自救时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_shrunk: Option<bool>,
+}
+
+/// 仅保留固定用途，不把原始任务元数据或历史消息写入日志。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RequestPurpose {
+    MemoryExtract,
+    MemoryConsolidation,
+    ThreadTitle,
+}
+
+pub(crate) fn request_purpose(request: &Value) -> Option<RequestPurpose> {
+    use RequestPurpose::*;
+    match request.get("model").and_then(Value::as_str).map(str::trim) {
+        Some(crate::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL) => return Some(MemoryExtract),
+        Some(crate::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL) => return Some(MemoryConsolidation),
+        _ => {}
+    }
+    let metadata = request.get("client_metadata")?;
+    let nested = metadata.get("x-codex-turn-metadata");
+    let parsed = nested.and_then(Value::as_str).and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let mut purpose = None;
+    for source in [Some(metadata), parsed.as_ref().or(nested)].into_iter().flatten() {
+        for key in ["turn_trigger", "thread_source", "task_type"] {
+            let candidate = match source.get(key).and_then(Value::as_str).map(str::trim) {
+                Some("memory_stage1" | "memory_extract") => MemoryExtract,
+                Some("memory_stage2" | "memory_consolidation") => MemoryConsolidation,
+                Some("thread_title") => ThreadTitle,
+                _ => continue,
+            };
+            if purpose.is_some_and(|previous| previous != candidate) {
+                return None;
+            }
+            purpose = Some(candidate);
+        }
+    }
+    purpose
 }
 
 /// 管理器「请求日志」页展示的一条记录。
@@ -154,6 +352,11 @@ pub struct RequestLogEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<RequestUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<RequestPurpose>,
+    /// 只记录明确的本地拒绝，不根据错误文本、模型名或 HTTP 状态码猜测。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locally_rejected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_summary: Option<RequestContextSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<crate::gateway::activity::RouteRecord>,
@@ -171,6 +374,18 @@ pub struct RequestLogEntry {
     /// 网关模式下发起请求的 Agent（claude / grok）；Codex 直连代理的旧记录为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// 发往上游的 JSON 请求体字节数（未压缩，#3879）。只记数字，不记内容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body_bytes: Option<u64>,
+    /// 请求体里内联 base64 图片的张数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_image_count: Option<u32>,
+    /// 内联图片 data URL 的总字节数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_image_bytes: Option<u64>,
+    /// 上游回 413 后是否用压小的请求体重发过。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_shrunk: Option<bool>,
 }
 
 impl RequestTrace {
@@ -181,6 +396,23 @@ impl RequestTrace {
 }
 
 impl RequestLogEntry {
+    /// 把请求轨迹里的请求体大小 / 内联图片 / 413 缩小重发标记拷到日志条目上（#3879）。
+    /// 轨迹里没有的字段不清掉已有值。
+    pub(crate) fn apply_payload_stats(&mut self, trace: &RequestTrace) {
+        self.request_body_bytes = trace.request_body_bytes.or(self.request_body_bytes);
+        self.inline_image_count = trace.inline_image_count.or(self.inline_image_count);
+        self.inline_image_bytes = trace.inline_image_bytes.or(self.inline_image_bytes);
+        self.payload_shrunk = trace.payload_shrunk.or(self.payload_shrunk);
+    }
+
+    /// 从另一条快照补上这里还没有的请求体统计。
+    fn merge_payload_stats_from(&mut self, other: &RequestLogEntry) {
+        self.request_body_bytes = self.request_body_bytes.or(other.request_body_bytes);
+        self.inline_image_count = self.inline_image_count.or(other.inline_image_count);
+        self.inline_image_bytes = self.inline_image_bytes.or(other.inline_image_bytes);
+        self.payload_shrunk = self.payload_shrunk.or(other.payload_shrunk);
+    }
+
     pub fn new_id(started_at_ms: u64) -> String {
         let sequence = ENTRY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         format!("{started_at_ms}-{sequence}")
@@ -201,6 +433,27 @@ impl RequestLogEntry {
             self.model.trim()
         } else {
             self.upstream_model.trim()
+        }
+    }
+
+    /// 状态条等展示层用的模型名：模型 slug 前缀是创建供应商时固定的稳定路由 ID
+    /// （issue #3800），供应商改名后继续展示会把旧内部 ID 当成当前供应商名。
+    /// 模型 slug 前缀与 `relay_id` 一致且供应商仍在时，用请求发生时的
+    /// `relay_name`（当时的显示名）替换前缀；其余情况（无供应商、名称为空、
+    /// 模型不带该前缀）原样返回，绝不改写非本供应商的模型名。
+    pub fn display_model(&self) -> String {
+        let model = self.model.trim();
+        let relay_id = self.relay_id.trim();
+        let relay_name = self.relay_name.trim();
+        if relay_id.is_empty() || relay_name.is_empty() {
+            return model.to_string();
+        }
+        match model
+            .strip_prefix(relay_id)
+            .filter(|rest| rest.starts_with('/') && rest.len() > 1)
+        {
+            Some(rest) => format!("{relay_name}{rest}"),
+            None => model.to_string(),
         }
     }
 
@@ -237,19 +490,79 @@ fn live_requests() -> &'static std::sync::Mutex<std::collections::BTreeMap<Strin
     LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
+fn live_cancels() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>,
+> {
+    static CANCELS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    > = std::sync::OnceLock::new();
+    CANCELS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 在请求日志里手动取消一条进行中的请求（#3250）。
+/// 触发其取消通道后，正在等待上游连接或流式接收的任务会立即中断并释放连接。
+pub fn cancel_live_request(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let sender = live_cancels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(trimmed)
+        .cloned();
+    let Some(sender) = sender else {
+        return false;
+    };
+    // 用 send_replace 保证即使此刻尚未有 wait_cancelled 订阅者，取消状态也会立即生效。
+    sender.send_replace(true);
+    update_running_phase(trimmed, "cancelling");
+    true
+}
+
+/// 等待指定进行中请求被手动取消；若不存在或未传 id 则永不返回。
+pub async fn wait_cancelled(id: Option<&str>) {
+    let Some(id) = id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return std::future::pending().await;
+    };
+    let rx = live_cancels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(id)
+        .map(tokio::sync::watch::Sender::subscribe);
+    let Some(mut rx) = rx else {
+        return std::future::pending().await;
+    };
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
 /// 请求开始：先登记到内存里的进行中列表，管理器即可显示「运行中」并计时。
 pub fn start_request(entry: &RequestLogEntry) {
     let mut live = live_requests()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cancels = live_cancels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     live.insert(entry.id.clone(), entry.clone());
-    // 防止异常退出前请求堆积；只保留最近的 64 条进行中记录。
-    while live.len() > 64 {
-        if let Some(oldest) = live.keys().next().cloned() {
-            live.remove(&oldest);
-        } else {
-            break;
-        }
+    cancels
+        .entry(entry.id.clone())
+        .or_insert_with(|| tokio::sync::watch::channel(false).0);
+}
+
+pub(crate) fn mark_local_rejection(id: &str) {
+    if let Ok(mut live) = live_requests().lock()
+        && let Some(entry) = live.get_mut(id)
+    {
+        entry.locally_rejected = true;
     }
 }
 
@@ -272,15 +585,35 @@ pub(crate) fn update_running_context(id: &str, body: &Value) {
 
 /// 请求结束：从进行中列表移除并写入 JSONL。
 pub fn finish_request(entry: &RequestLogEntry) {
+    // 网关按响应头记了成功的流：这里拿到最终结果，半途断流补记 Key 失败（#3563）。
+    crate::gateway::pipeline::settle_stream(
+        &entry.id,
+        entry.success,
+        entry.stream_outcome.as_deref(),
+    );
     let recorded = live_requests().lock().ok().and_then(|mut live| live.remove(&entry.id));
-    let logged = recorded.and_then(|recorded| {
-        if recorded.context_summary.is_none() && recorded.route.is_none() { return None; }
+    if let Ok(mut cancels) = live_cancels().lock() {
+        cancels.remove(&entry.id);
+    }
+    let logged = recorded.map(|recorded| {
         let mut logged = entry.clone();
-        logged.context_summary = recorded.context_summary;
-        logged.route = recorded.route;
-        Some(logged)
+        // 请求体统计由协议代理直接写进进行中条目（#3879），调用方快照里没有时从这里补。
+        // 要在下面按字段移走 recorded 之前做。
+        logged.merge_payload_stats_from(&recorded);
+        logged.context_summary = logged.context_summary.or(recorded.context_summary);
+        logged.route = logged.route.or(recorded.route);
+        logged.locally_rejected |= recorded.locally_rejected;
+        logged.first_token_ms = logged.first_token_ms.or(recorded.first_token_ms);
+        if logged.relay_id.is_empty() {
+            logged.relay_id = recorded.relay_id;
+            logged.relay_name = recorded.relay_name;
+            logged.upstream_model = recorded.upstream_model;
+            logged.wire_api = recorded.wire_api;
+        }
+        logged
     });
-    if let Err(error) = append_request_log(logged.as_ref().unwrap_or(entry))
+    let logged = logged.as_ref().unwrap_or(entry);
+    if let Err(error) = append_request_log(logged)
         && let Err(diagnostic_error) = crate::diagnostic_log::append_diagnostic_log(
             "request_log.write_or_trim_failed",
             serde_json::json!({ "error": error.to_string() }),
@@ -292,7 +625,8 @@ pub fn finish_request(entry: &RequestLogEntry) {
     }
     // 单元测试里默认路径指向真实用户状态目录，同样不写。
     if !(cfg!(test) && log_path_override().is_none()) {
-        crate::gateway::usage::record_entry(entry);
+        crate::gateway::usage::record_entry(logged);
+        crate::gateway::otlp::enqueue_request_log(logged, None);
     }
 }
 
@@ -311,8 +645,20 @@ pub fn update_running(entry: &RequestLogEntry) {
             updated.phase = current.phase.clone();
         }
         updated.route = current.route.take().or(updated.route);
+        updated.locally_rejected |= current.locally_rejected;
         updated.context_summary = current.context_summary.take().or(updated.context_summary);
+        updated.merge_payload_stats_from(current);
         *current = updated;
+    }
+}
+
+/// 协议代理算出请求体大小 / 内联图片 / 413 缩小重发后写进进行中条目（#3879）。
+/// 只有数字；结束时 [`finish_request`] 会把它们带进落盘的日志。
+pub(crate) fn update_running_payload_stats(id: &str, trace: &RequestTrace) {
+    if let Ok(mut live) = live_requests().lock()
+        && let Some(entry) = live.get_mut(id)
+    {
+        entry.apply_payload_stats(trace);
     }
 }
 
@@ -436,7 +782,8 @@ pub fn append_request_log_at(path: &Path, entry: &RequestLogEntry) -> std::io::R
         entry: &'a RequestLogEntry,
         appended_at_ms: u64,
     }
-    let _guard = lock_request_log()?;
+    let guard = lock_request_log()?;
+    let lock = lock_request_log_file(path)?;
     // 完成时间取在锁外；只有这里的时间才能界定被轮转的物理前缀。
     let mut line = serde_json::to_vec(&PhysicalEntry {
         entry,
@@ -444,9 +791,6 @@ pub fn append_request_log_at(path: &Path, entry: &RequestLogEntry) -> std::io::R
     })
     .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     line.push(b'\n');
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
@@ -462,30 +806,128 @@ pub fn append_request_log_at(path: &Path, entry: &RequestLogEntry) -> std::io::R
         }
     }
     file.write_all(&line)?;
-    let needs_trim = file.metadata()?.len() > MAX_LOG_BYTES;
+    let len = file.metadata()?.len();
     drop(file);
-    if needs_trim {
-        trim_request_log_to_tail(path, KEEP_LOG_BYTES)?;
+    let last_line_start = len.saturating_sub(line.len() as u64);
+    if len > MAX_LOG_BYTES && last_line_start > 0 {
+        let mut positions = CapturePositions::load(path)?;
+        if positions.committed.is_empty() {
+            let start = (len - KEEP_LOG_BYTES).min(last_line_start);
+            trim_request_log(path, std::fs::File::open(path)?, start, None)?;
+        } else if len > MAX_CAPTURE_LOG_BYTES {
+            let start = (len - MAX_CAPTURE_LOG_BYTES / 2).min(last_line_start);
+            let gap = crate::launcher::current_time_ms();
+            let file = std::fs::File::open(path)?;
+            // 文件头保留缺口标记，采集器下次不能按完整覆盖确认这段证据。
+            positions.invalidate(path)?;
+            let removed = trim_request_log(path, file, start, Some(gap))?;
+            drop(lock);
+            drop(guard);
+            if let Err(error) = crate::diagnostic_log::append_diagnostic_log(
+                "request_log.capture_overflow",
+                serde_json::json!({ "gapBeforeMs": gap, "removedBytes": removed }),
+            ) {
+                eprintln!("request evidence buffer overflowed; diagnostic log failed: {error}");
+            }
+        }
     }
     Ok(())
 }
 
-fn trim_request_log_to_tail(path: &Path, keep_bytes: u64) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
+/// 采集快照只保留文件身份、边界和末行，不在 SQLite 提交期间持有文件。
+#[doc(hidden)]
+pub struct RequestLogSnapshot {
+    identity: (u64, u64),
+    generation: u64,
+    read_len: u64,
+    len: u64,
+    anchor: Vec<u8>,
+}
 
-    let mut file = std::fs::File::open(path)?;
-    let offset = file.metadata()?.len().saturating_sub(keep_bytes);
-    file.seek(SeekFrom::Start(offset))?;
-    let mut tail = Vec::new();
-    file.take(keep_bytes).read_to_end(&mut tail)?;
-    let start = if offset > 0 {
-        tail.iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(tail.len(), |position| position + 1)
-    } else {
-        0
-    };
-    std::fs::write(path, &tail[start..])
+impl RequestLogSnapshot {
+    pub fn new(
+        path: &Path,
+        _lock: &std::fs::File,
+        file: &std::fs::File,
+        contents: &[u8],
+    ) -> std::io::Result<Option<Self>> {
+        let Some(end) = contents.iter().rposition(|byte| *byte == b'\n') else {
+            return Ok(None);
+        };
+        let start = contents[..end]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |position| position + 1);
+        Ok(Some(Self {
+            identity: crate::codex_sqlite::opened_file_identity(file)?,
+            generation: CapturePositions::load(path)?.generation,
+            read_len: contents.len() as u64,
+            len: end as u64 + 1,
+            anchor: contents[start..=end].to_vec(),
+        }))
+    }
+}
+
+/// 生成 `/proxy-status` 只读快照（进行中的代理请求按开始时间倒序），
+/// 供本地 helper HTTP 路由与同进程桥接直读共用。
+pub(crate) fn proxy_status_snapshot() -> Value {
+    let mut active = running_requests();
+    active.sort_by_key(|entry| std::cmp::Reverse(entry.started_at_ms));
+    let requests = active
+        .into_iter()
+        .map(|entry| {
+            serde_json::json!({
+                "id": entry.id,
+                "model": entry.display_model(),
+                "threadId": entry.thread_id,
+                "relayName": entry.relay_name,
+                "startedAtMs": entry.started_at_ms,
+                "attempts": entry.attempts,
+                "autoRetries": entry.auto_retries,
+                "retryReasons": entry.retry_reasons,
+                "phase": entry.phase,
+                "firstTokenMs": entry.first_token_ms,
+                "estimatedOutputTokens": entry.estimated_output_tokens,
+                "attemptDetails": entry.attempt_details,
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "status": "ok",
+        "requests": requests
+    })
+}
+
+fn trim_request_log(
+    path: &Path,
+    mut file: std::fs::File,
+    start: u64,
+    gap: Option<u64>,
+) -> std::io::Result<u64> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+
+    file.seek(SeekFrom::Start(start - 1))?;
+    let mut reader = BufReader::new(file);
+    let removed = start - 1 + reader.skip_until(b'\n')? as u64;
+    crate::settings::atomic_write_stream(
+        path,
+        move |output| {
+            if let Some(gap) = gap {
+                writeln!(output, "{}", serde_json::json!({ "captureGapBeforeMs": gap }))?;
+            }
+            std::io::copy(&mut reader, output)?;
+            #[cfg(test)]
+            if std::env::var_os("CPP_LOG_ROTATION_CHILD").as_deref() == Some(path.as_os_str()) {
+                std::fs::write(path.with_added_extension("copied"), [])?;
+                tests::wait_for(&path.with_added_extension("contended"));
+            }
+            Ok(())
+        },
+        true,
+    )
+    .map_err(std::io::Error::other)?;
+    invalidate_recent_tail_cache(path);
+    Ok(removed)
 }
 
 /// 读取最近 `limit` 条请求日志（含正在进行的请求），按开始时间倒序返回。
@@ -502,6 +944,8 @@ pub fn read_request_logs(limit: usize) -> std::io::Result<Vec<RequestLogEntry>> 
 pub struct RequestLogFilter {
     /// 只要这个时间之后开始的请求。
     pub since_ms: Option<u64>,
+    /// 不含此刻及之后开始的请求。
+    pub until_ms: Option<u64>,
     pub agent: Option<String>,
     pub relay_id: Option<String>,
     /// 只要没有供应商归属（`relay_id` 为空）的请求：对应用量统计「按供应商」里的「未知」行，和不筛供应商是两回事。
@@ -518,6 +962,7 @@ impl RequestLogFilter {
             entry.timestamp_ms
         };
         self.since_ms.is_none_or(|since| started >= since)
+            && self.until_ms.is_none_or(|until| started < until)
             && self.agent.as_deref().is_none_or(|agent| entry.agent_id() == agent)
             && self.relay_id.as_deref().is_none_or(|relay| entry.relay_id == relay)
             && (!self.relay_unknown || entry.relay_id.trim().is_empty())
@@ -649,6 +1094,7 @@ pub fn read_request_logs_after_at(
     file.seek(SeekFrom::Start(cursor.offset))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
+    drop(file);
     drop(guard);
     let mut chunks = bytes.split_inclusive(|byte| *byte == b'\n');
     // 游标那一行必须还是同一条记录，否则日志被清空或裁剪过，偏移已经不作数。
@@ -706,6 +1152,103 @@ pub fn read_request_logs_at(path: &Path, limit: usize) -> std::io::Result<Vec<Re
 
 /// 实时请求流只读日志末尾这么多字节，够放几百条记录。
 const RECENT_TAIL_BYTES: u64 = 256 * 1024;
+/// 增量 tail 缓存最多保留的最近条目数（覆盖 `/request-log/recent` 最大 limit=100）。
+const RECENT_TAIL_CACHE_LIMIT: usize = 128;
+const RECENT_TAIL_CACHE_PATHS: usize = 16;
+const RECENT_TAIL_ANCHOR_BYTES: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RECENT_TAIL_FULL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct RecentTailCacheEntry {
+    identity: (u64, u64),
+    parsed_offset: u64,
+    file_len: u64,
+    modified: Option<std::time::SystemTime>,
+    head_anchor: Vec<u8>,
+    anchor: Vec<u8>,
+    end_anchor: Vec<u8>,
+    entries: VecDeque<RequestLogEntry>,
+    /// 缓存中的不带换行的末尾完整 JSON 条目（下次增量读取时仍从 `parsed_offset` 重读，避免截断半行）。
+    trailing_entry: Option<RequestLogEntry>,
+    exhausted: bool,
+}
+
+static RECENT_TAIL_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<(std::collections::HashMap<PathBuf, RecentTailCacheEntry>, VecDeque<PathBuf>)>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn invalidate_recent_tail_cache(path: &Path) {
+    let mut cache = RECENT_TAIL_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.0.remove(path).is_some() {
+        cache.1.retain(|existing| existing != path);
+    }
+}
+
+fn store_recent_tail_cache(path: &Path, entry: RecentTailCacheEntry) {
+    let mut cache = RECENT_TAIL_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (map, order) = &mut *cache;
+    let key = path.to_path_buf();
+    if map.insert(key.clone(), entry).is_none() {
+        order.push_back(key);
+    }
+    while order.len() > RECENT_TAIL_CACHE_PATHS {
+        if let Some(oldest) = order.pop_front() {
+            map.remove(&oldest);
+        }
+    }
+}
+
+fn read_anchor_at(file: &mut std::fs::File, end_pos: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let start = end_pos.saturating_sub(RECENT_TAIL_ANCHOR_BYTES as u64);
+    let len = (end_pos - start) as usize;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_head_anchor(file: &mut std::fs::File, file_len: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let len = (file_len.min(RECENT_TAIL_ANCHOR_BYTES as u64)) as usize;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn collect_recent_entries(
+    entries: &VecDeque<RequestLogEntry>,
+    trailing: Option<&RequestLogEntry>,
+    limit: usize,
+) -> Vec<RequestLogEntry> {
+    let mut out = Vec::with_capacity(limit.min(entries.len() + usize::from(trailing.is_some())));
+    if let Some(last) = trailing
+        && out.len() < limit
+    {
+        out.push(last.clone());
+    }
+    for item in entries.iter().rev() {
+        if out.len() >= limit {
+            break;
+        }
+        out.push(item.clone());
+    }
+    out
+}
 
 /// 读取最近 `limit` 条请求日志（含正在进行的请求），按开始时间倒序返回。
 /// 给托盘、总览这种每秒轮询的实时请求流用：只读文件末尾，不每次解析整个日志。
@@ -717,38 +1260,234 @@ pub fn read_recent_request_logs(limit: usize) -> std::io::Result<Vec<RequestLogE
     Ok(entries)
 }
 
-/// 只读日志文件末尾一段；末尾凑不够 `limit` 条时退回整文件读取。
+/// 增量 tail 读取最近 `limit` 条请求日志：文件未变化直接复用缓存，纯追加时仅解析新增字节，
+/// 截断、轮转、原地覆写或末尾窗口不足时自动回退重读。
 pub fn read_recent_request_logs_at(path: &Path, limit: usize) -> std::io::Result<Vec<RequestLogEntry>> {
     use std::io::{Read, Seek, SeekFrom};
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let guard = lock_request_log()?;
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            invalidate_recent_tail_cache(path);
+            return Ok(Vec::new());
+        }
         Err(error) => return Err(error),
     };
-    let start = file.metadata()?.len().saturating_sub(RECENT_TAIL_BYTES);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    drop(guard);
-    let mut lines = bytes.split(|byte| *byte == b'\n');
-    // 从文件中间开始读时，第一行多半被截断，丢掉。
-    if start > 0 {
-        lines.next();
-    }
-    let mut entries = VecDeque::with_capacity(limit.min(1024));
-    for line in lines {
-        if let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(line.trim_ascii()) {
-            entries.push_back(entry);
-            if entries.len() > limit {
-                entries.pop_front();
+    let meta = file.metadata()?;
+    let file_len = meta.len();
+    let modified = meta.modified().ok();
+    let identity = crate::codex_sqlite::opened_file_identity(&file)?;
+
+    // limit 在缓存容量内时优先尝试命中缓存或增量读取。
+    if limit <= RECENT_TAIL_CACHE_LIMIT {
+        let cached = {
+            let mut cache = RECENT_TAIL_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // 取出与写回必须同时维护淘汰顺序，避免重复路径淘汰刚写回的缓存。
+            cache.1.retain(|existing| existing != path);
+            cache.0.remove(path)
+        };
+        if let Some(mut cached) = cached {
+            let enough_history = cached.entries.len() + usize::from(cached.trailing_entry.is_some()) >= limit
+                || cached.exhausted;
+            if cached.identity == identity && enough_history {
+                // 分支 1：长度与修改时间均未变，核对首尾各 64 字节锚点防同毫秒原地覆写。
+                if cached.file_len == file_len && cached.modified == modified {
+                    let current_head_anchor = read_head_anchor(&mut file, file_len)?;
+                    let current_end_anchor = read_anchor_at(&mut file, file_len)?;
+                    if current_head_anchor == cached.head_anchor
+                        && current_end_anchor == cached.end_anchor
+                    {
+                        let result = collect_recent_entries(
+                            &cached.entries,
+                            cached.trailing_entry.as_ref(),
+                            limit,
+                        );
+                        store_recent_tail_cache(path, cached);
+                        return Ok(result);
+                    }
+                }
+                // 分支 2：文件确实变长且已解析偏移处锚点一致，只读新增字节。
+                if file_len > cached.file_len && file_len >= cached.parsed_offset {
+                    let current_anchor = read_anchor_at(&mut file, cached.parsed_offset)?;
+                    if current_anchor == cached.anchor {
+                        file.seek(SeekFrom::Start(cached.parsed_offset))?;
+                        let mut delta = Vec::new();
+                        file.read_to_end(&mut delta)?;
+                        let end_anchor = read_anchor_at(&mut file, file_len)?;
+                        drop(file);
+                        drop(guard);
+
+                        let mut new_parsed_offset = cached.parsed_offset;
+                        let mut trailing_entry = None;
+                        for chunk in delta.split_inclusive(|byte| *byte == b'\n') {
+                            if chunk.ends_with(b"\n") {
+                                new_parsed_offset += chunk.len() as u64;
+                                if let Ok(entry) =
+                                    serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii())
+                                {
+                                    cached.entries.push_back(entry);
+                                    if cached.entries.len() > RECENT_TAIL_CACHE_LIMIT {
+                                        cached.entries.pop_front();
+                                        cached.exhausted = false;
+                                    }
+                                }
+                            } else if let Ok(entry) =
+                                serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii())
+                            {
+                                trailing_entry = Some(entry);
+                            }
+                        }
+
+                        if new_parsed_offset > cached.parsed_offset {
+                            let consumed = (new_parsed_offset - cached.parsed_offset) as usize;
+                            let new_anchor = if consumed >= RECENT_TAIL_ANCHOR_BYTES {
+                                delta[consumed - RECENT_TAIL_ANCHOR_BYTES..consumed].to_vec()
+                            } else {
+                                let keep = RECENT_TAIL_ANCHOR_BYTES - consumed;
+                                let old_tail_start = cached.anchor.len().saturating_sub(keep);
+                                let mut combined =
+                                    Vec::with_capacity((cached.anchor.len() - old_tail_start) + consumed);
+                                combined.extend_from_slice(&cached.anchor[old_tail_start..]);
+                                combined.extend_from_slice(&delta[..consumed]);
+                                combined
+                            };
+                            cached.anchor = new_anchor;
+                            cached.parsed_offset = new_parsed_offset;
+                        }
+                        cached.file_len = file_len;
+                        cached.modified = modified;
+                        cached.end_anchor = end_anchor;
+                        cached.trailing_entry = trailing_entry;
+
+                        let result = collect_recent_entries(
+                            &cached.entries,
+                            cached.trailing_entry.as_ref(),
+                            limit,
+                        );
+                        store_recent_tail_cache(path, cached);
+                        return Ok(result);
+                    }
+                }
             }
         }
     }
-    if start > 0 && entries.len() < limit {
-        return read_request_logs_at(path, limit);
+
+    // 分支 3：冷启动、截断/轮转、锚点失配或超出缓存条数时按尾部窗口（必要时整文件）重读。
+    #[cfg(test)]
+    TEST_RECENT_TAIL_FULL_SCANS.with(|count| count.set(count.get() + 1));
+    let cap = limit.max(RECENT_TAIL_CACHE_LIMIT);
+    let head_anchor = read_head_anchor(&mut file, file_len)?;
+    let start = file_len.saturating_sub(RECENT_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    drop(file);
+    drop(guard);
+
+    let parse_slice = |buf: &[u8], base_offset: u64, skip_first_partial: bool, keep_cap: usize| {
+        let mut chunks = buf.split_inclusive(|byte| *byte == b'\n');
+        let mut parsed_offset = base_offset;
+        if skip_first_partial
+            && let Some(first) = chunks.next()
+        {
+            if first.ends_with(b"\n") {
+                parsed_offset += first.len() as u64;
+            } else {
+                return (VecDeque::new(), None, parsed_offset, false);
+            }
+        }
+        let mut entries = VecDeque::with_capacity(keep_cap.min(1024));
+        let mut trailing_entry = None;
+        let mut dropped = false;
+        for chunk in chunks {
+            if chunk.ends_with(b"\n") {
+                parsed_offset += chunk.len() as u64;
+                if let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii()) {
+                    entries.push_back(entry);
+                    if entries.len() > keep_cap {
+                        entries.pop_front();
+                        dropped = true;
+                    }
+                }
+            } else if let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii()) {
+                trailing_entry = Some(entry);
+            }
+        }
+        (entries, trailing_entry, parsed_offset, dropped)
+    };
+
+    let (mut entries, mut trailing_entry, mut parsed_offset, mut dropped) =
+        parse_slice(&bytes, start, start > 0, cap);
+    let mut used_full_file = start == 0;
+    let mut anchor_source = &bytes[..];
+    let mut anchor_base = start;
+    let mut full_bytes = Vec::new();
+
+    if start > 0 && entries.len() + usize::from(trailing_entry.is_some()) < limit {
+        let guard = lock_request_log()?;
+        full_bytes = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                invalidate_recent_tail_cache(path);
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        drop(guard);
+        let parsed = parse_slice(&full_bytes, 0, false, cap);
+        entries = parsed.0;
+        trailing_entry = parsed.1;
+        parsed_offset = parsed.2;
+        dropped = parsed.3;
+        used_full_file = true;
+        anchor_source = &full_bytes[..];
+        anchor_base = 0;
     }
-    Ok(entries.into_iter().rev().collect())
+
+    let result = collect_recent_entries(&entries, trailing_entry.as_ref(), limit);
+
+    let full_fallback_matches_meta = start == 0 || !used_full_file || full_bytes.len() as u64 == file_len;
+    if limit <= RECENT_TAIL_CACHE_LIMIT && full_fallback_matches_meta {
+        let parsed_rel = (parsed_offset.saturating_sub(anchor_base)) as usize;
+        let anchor_start = parsed_rel.saturating_sub(RECENT_TAIL_ANCHOR_BYTES);
+        let anchor = anchor_source
+            .get(anchor_start..parsed_rel)
+            .unwrap_or_default()
+            .to_vec();
+        let end_start = anchor_source.len().saturating_sub(RECENT_TAIL_ANCHOR_BYTES);
+        let end_anchor = anchor_source[end_start..].to_vec();
+        let mut cached_entries = entries;
+        while cached_entries.len() > RECENT_TAIL_CACHE_LIMIT {
+            cached_entries.pop_front();
+            dropped = true;
+        }
+        store_recent_tail_cache(
+            path,
+            RecentTailCacheEntry {
+                identity,
+                parsed_offset,
+                file_len: anchor_base + anchor_source.len() as u64,
+                modified,
+                head_anchor: if anchor_base == 0 {
+                    let len = anchor_source.len().min(RECENT_TAIL_ANCHOR_BYTES);
+                    anchor_source[..len].to_vec()
+                } else {
+                    head_anchor
+                },
+                anchor,
+                end_anchor,
+                entries: cached_entries,
+                trailing_entry,
+                exhausted: used_full_file && !dropped,
+            },
+        );
+    }
+    Ok(result)
 }
 
 pub fn clear_request_logs() -> std::io::Result<()> {
@@ -757,11 +1496,18 @@ pub fn clear_request_logs() -> std::io::Result<()> {
 
 pub fn clear_request_logs_at(path: &Path) -> std::io::Result<()> {
     let _guard = lock_request_log()?;
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+    let _lock = lock_request_log_file(path)?;
+    let mut positions = CapturePositions::load(path)?;
+    if !positions.committed.is_empty() {
+        positions.invalidate(path)?;
     }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    invalidate_recent_tail_cache(path);
+    Ok(())
 }
 
 /// 强证据不使用旧解析器的 cached=0 回退，也不把 HTTP 200 当作完成。
@@ -822,13 +1568,24 @@ pub(crate) fn converted_final_response_usage(
     })
 }
 
-/// 从非流式 Responses JSON（或 `response.completed` 的 data）里提取 usage。
+/// 从非流式 Responses JSON（或 `response.completed` 的 data）里提取 usage 与实际 service_tier（#3065）。
 pub fn usage_from_response_json(value: &Value) -> Option<RequestUsage> {
-    let usage = value
-        .get("response")
+    let response_obj = value.get("response");
+    let usage = response_obj
         .and_then(|response| response.get("usage"))
         .or_else(|| value.get("usage"))?;
-    usage_from_responses_usage(usage)
+    let mut parsed = usage_from_responses_usage(usage)?;
+    let tier = response_obj
+        .and_then(|response| response.get("service_tier"))
+        .or_else(|| value.get("service_tier"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if tier.is_some() {
+        parsed.service_tier = tier;
+    }
+    Some(parsed)
 }
 
 /// Responses / Anthropic 形状的 usage 对象（input_tokens / output_tokens）。
@@ -859,16 +1616,26 @@ fn usage_from_responses_usage(usage: &Value) -> Option<RequestUsage> {
         cached_tokens: cached_tokens.unwrap_or(0),
         cached_tokens_known: cached_tokens.is_some(),
         reasoning_tokens,
+        service_tier: None,
     })
 }
 
-/// 从任意响应 JSON 里尽力提取 usage（含 chat completions 的 prompt/completion 字段）。
+/// 从任意响应 JSON 里尽力提取 usage（含 chat completions 的 prompt/completion 字段与 service_tier）。
 pub fn usage_from_body_bytes(body: &[u8]) -> Option<RequestUsage> {
     let value: Value = serde_json::from_slice(body).ok()?;
     if let Some(usage) = usage_from_response_json(&value) {
         return Some(usage);
     }
-    usage_from_usage_value(value.get("usage")?)
+    let mut parsed = usage_from_usage_value(value.get("usage")?)?;
+    if parsed.service_tier.is_none() {
+        parsed.service_tier = value
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    Some(parsed)
 }
 
 /// 从单个 usage 对象里提取用量：Responses / Anthropic 的 input/output 字段与
@@ -899,6 +1666,7 @@ pub fn usage_from_usage_value(usage: &Value) -> Option<RequestUsage> {
         cached_tokens: cached_tokens.unwrap_or(0),
         cached_tokens_known: cached_tokens.is_some(),
         reasoning_tokens,
+        service_tier: None,
     })
 }
 
@@ -906,6 +1674,76 @@ pub fn usage_from_usage_value(usage: &Value) -> Option<RequestUsage> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn display_model_maps_stale_provider_prefix_to_current_name() {
+        let mut row = entry("display-model");
+        row.model = "old-provider/kimi-k2".to_string();
+        row.relay_id = "old-provider".to_string();
+        row.relay_name = "新供应商".to_string();
+        assert_eq!(row.display_model(), "新供应商/kimi-k2");
+
+        // 名称没变：展示名保持原样，不重复拼接。
+        row.relay_name = "old-provider".to_string();
+        assert_eq!(row.display_model(), "old-provider/kimi-k2");
+
+        // 无供应商 / 无名称 / 前缀对不上：原样返回，绝不误改。
+        row.relay_name = String::new();
+        assert_eq!(row.display_model(), "old-provider/kimi-k2");
+        row.relay_id = String::new();
+        row.relay_name = "新供应商".to_string();
+        assert_eq!(row.display_model(), "old-provider/kimi-k2");
+        row.relay_id = "relay-a".to_string();
+        assert_eq!(row.display_model(), "old-provider/kimi-k2");
+
+        // 非供应商前缀的内部模型名不受影响。
+        row.model = "cpx-memory/extract".to_string();
+        assert_eq!(row.display_model(), "cpx-memory/extract");
+    }
+
+    #[test]
+    fn request_purpose_requires_explicit_unambiguous_evidence() {
+        use super::{request_purpose, RequestPurpose::*};
+        for (body, expected) in [
+            (json!({"model":"cpx-memory/extract"}), Some(MemoryExtract)),
+            (json!({"model":"cpx-memory/consolidation"}), Some(MemoryConsolidation)),
+            (json!({"client_metadata":{"thread_source":"thread_title"}}), Some(ThreadTitle)),
+            (json!({"client_metadata":{"x-codex-turn-metadata":r#"{"turn_trigger":"memory_stage1"}"#}}), Some(MemoryExtract)),
+            (json!({"client_metadata":{"x-codex-turn-metadata":{"task_type":"memory_stage2"}}}), Some(MemoryConsolidation)),
+            (json!({"client_metadata":{"thread_source":"thread_title","task_type":"memory_stage1"}}), None),
+            (json!({"model":"gpt-6-luna","input":"memory_stage1"}), None),
+        ] {
+            assert_eq!(request_purpose(&body), expected);
+        }
+        let mut row = entry("purpose");
+        let legacy = serde_json::to_value(&row).unwrap();
+        assert!(legacy.get("purpose").is_none());
+        assert!(legacy.get("locallyRejected").is_none());
+        let old = serde_json::from_value::<RequestLogEntry>(legacy).unwrap();
+        assert!(old.purpose.is_none() && !old.locally_rejected);
+        row.purpose = Some(MemoryExtract);
+        assert_eq!(serde_json::to_value(row).unwrap()["purpose"], "memoryExtract");
+    }
+
+    #[test]
+    fn only_rejected_request_keeps_local_evidence_through_refresh_and_finish() {
+        let _guard = request_log_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("requests.jsonl");
+        set_request_log_path_for_tests(Some(path.clone()));
+        let first = entry("rejected-memory");
+        let second = entry("other-request");
+        start_request(&first);
+        start_request(&second);
+        super::mark_local_rejection(&first.id);
+        update_running(&first);
+        finish_request(&first);
+        finish_request(&second);
+        set_request_log_path_for_tests(None);
+        let rows = super::read_request_logs_at(&path, 10).unwrap();
+        assert!(rows.iter().any(|row| row.id == first.id && row.locally_rejected));
+        assert!(rows.iter().any(|row| row.id == second.id && !row.locally_rejected));
+    }
 
     #[test]
     fn context_summary_stays_with_the_exact_live_request() {
@@ -926,6 +1764,8 @@ mod tests {
     fn entry(id: &str) -> RequestLogEntry {
         RequestLogEntry {
             route: None,
+            purpose: None,
+            locally_rejected: false,
             context_summary: None,
             id: id.to_string(),
             timestamp_ms: 0,
@@ -959,11 +1799,16 @@ mod tests {
                 cached_tokens: 900,
                 cached_tokens_known: true,
                 reasoning_tokens: 50,
+                service_tier: None,
             }),
             cache_hit_ratio: None,
             final_response_evidence: None,
             final_response_id: None,
             agent: None,
+            request_body_bytes: None,
+            inline_image_count: None,
+            inline_image_bytes: None,
+            payload_shrunk: None,
         }
     }
 
@@ -1203,6 +2048,15 @@ mod tests {
         let relay = RequestLogFilter { relay_id: Some("relay-b".to_string()), since_ms: Some(3_500), ..Default::default() };
         assert_eq!(ids(&read_request_log_page_at(&path, 10, &relay).unwrap()), vec!["e3"]);
 
+        let bounded = RequestLogFilter {
+            since_ms: Some(2_000),
+            until_ms: Some(4_000),
+            ..Default::default()
+        };
+        let page = read_request_log_page_at(&path, 2, &bounded).unwrap();
+        assert_eq!(ids(&page), vec!["e2", "e1"]);
+        assert!(!page.more);
+
         let limited = read_request_log_page_at(&path, 2, &RequestLogFilter::default()).unwrap();
         assert_eq!(ids(&limited), vec!["e3", "e2"]);
         assert!(limited.more, "符合条件的不止这些");
@@ -1371,6 +2225,46 @@ mod tests {
     }
 
     #[test]
+    fn many_active_requests_keep_actual_supplier_and_first_token() {
+        let _guard = request_log_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(REQUEST_LOG_FILE);
+        set_request_log_path_for_tests(Some(path.clone()));
+        for index in 0..96 {
+            start_request(&entry(&format!("active-{index:03}")));
+        }
+        let trace = RequestTrace {
+            relay_id: "actual-relay".into(),
+            relay_name: "Actual relay".into(),
+            upstream_model: "actual-model".into(),
+            wire_api: "responses".into(),
+            ..Default::default()
+        };
+        update_running_route("active-000", &trace, true);
+        assert_eq!(running_requests().len(), 96);
+        let mut finished = entry("active-000");
+        finished.relay_id.clear();
+        finished.first_token_ms = None;
+        finish_request(&finished);
+        let saved = read_request_logs_at(&path, 1).unwrap().pop().unwrap();
+        assert_eq!(saved.relay_id, "actual-relay");
+        assert_eq!(saved.upstream_model, "actual-model");
+        assert_eq!(saved.first_token_ms, Some(120));
+        let mut final_route = entry("active-001");
+        final_route.relay_id = "final-relay".into();
+        finish_request(&final_route);
+        assert_eq!(
+            read_request_logs_at(&path, 1).unwrap()[0].relay_id,
+            "final-relay"
+        );
+        for index in 2..96 {
+            finish_request(&entry(&format!("active-{index:03}")));
+        }
+        assert!(running_requests().is_empty());
+        set_request_log_path_for_tests(None);
+    }
+
+    #[test]
     fn live_route_and_snapshot_updates_preserve_stream_progress() {
         let _guard = request_log_test_guard();
         let mut running = entry("live-route-progress");
@@ -1479,6 +2373,86 @@ mod tests {
     }
 
     #[test]
+    fn recent_logs_incremental_tail_reuses_cache_and_handles_append_truncate_and_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        for index in 0..5 {
+            append_request_log_at(&path, &entry(&format!("init-{index}"))).unwrap();
+        }
+
+        TEST_RECENT_TAIL_FULL_SCANS.with(|count| count.set(0));
+        let first = read_recent_request_logs_at(&path, 3).unwrap();
+        assert_eq!(
+            first.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["init-4", "init-3", "init-2"]
+        );
+        assert_eq!(TEST_RECENT_TAIL_FULL_SCANS.with(|c| c.get()), 1);
+
+        // 同一路径反复轮询不应挤掉自身的缓存。
+        for _ in 0..RECENT_TAIL_CACHE_PATHS * 2 {
+            assert_eq!(read_recent_request_logs_at(&path, 3).unwrap().len(), 3);
+        }
+        assert_eq!(TEST_RECENT_TAIL_FULL_SCANS.with(|c| c.get()), 1);
+
+        // 文件无变化时再次读取，不应重新触发全尾部扫描。
+        let second = read_recent_request_logs_at(&path, 3).unwrap();
+        assert_eq!(
+            second.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["init-4", "init-3", "init-2"]
+        );
+        assert_eq!(
+            TEST_RECENT_TAIL_FULL_SCANS.with(|c| c.get()),
+            1,
+            "文件未变化时应复用增量 tail 缓存，避免重扫"
+        );
+
+        // 追加新行后只做增量读取，不触发全尾部扫描。
+        append_request_log_at(&path, &entry("appended-5")).unwrap();
+        append_request_log_at(&path, &entry("appended-6")).unwrap();
+        let third = read_recent_request_logs_at(&path, 4).unwrap();
+        assert_eq!(
+            third.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["appended-6", "appended-5", "init-4", "init-3"]
+        );
+        assert_eq!(
+            TEST_RECENT_TAIL_FULL_SCANS.with(|c| c.get()),
+            1,
+            "仅追加新行时应按偏移增量读取，避免全尾部重扫"
+        );
+
+        // 截断或轮转替换后必须自动失效并读取到新内容。
+        clear_request_logs_at(&path).unwrap();
+        assert!(read_recent_request_logs_at(&path, 5).unwrap().is_empty());
+        append_request_log_at(&path, &entry("rotated-0")).unwrap();
+        let rotated = read_recent_request_logs_at(&path, 5).unwrap();
+        assert_eq!(
+            rotated.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["rotated-0"]
+        );
+
+        // 原地覆写同长度/更短内容也能正确感知。
+        let mut short_item = entry("short-a");
+        short_item.model = "m1".to_string();
+        let raw = format!("{}\n", serde_json::to_string(&short_item).unwrap());
+        std::fs::write(&path, &raw).unwrap();
+        let overwritten = read_recent_request_logs_at(&path, 5).unwrap();
+        assert_eq!(
+            overwritten.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["short-a"]
+        );
+        let mut same_len = entry("short-b");
+        same_len.model = "m2".to_string();
+        let raw2 = format!("{}\n", serde_json::to_string(&same_len).unwrap());
+        assert_eq!(raw.len(), raw2.len());
+        std::fs::write(&path, &raw2).unwrap();
+        let overwritten2 = read_recent_request_logs_at(&path, 5).unwrap();
+        assert_eq!(
+            overwritten2.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["short-b"]
+        );
+    }
+
+    #[test]
     fn recent_logs_include_running_requests() {
         let _guard = request_log_test_guard();
         let temp = tempfile::tempdir().unwrap();
@@ -1516,6 +2490,214 @@ mod tests {
         assert!(!logs.is_empty());
         assert_eq!(logs[0].id, "entry-39");
         assert!(logs.len() < 40, "裁剪后不应保留全部记录: {}", logs.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_descriptor_does_not_extend_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let capture = RequestLogCapture::new(path.clone()).unwrap();
+        let inherited = capture._lease.try_clone().unwrap();
+        let first = capture.id;
+        let other = RequestLogCapture::new(path.clone()).unwrap();
+        assert_ne!(other.id, first);
+        drop(capture);
+        // 仍活着的另一采集器不能被误回收，退出的槽位应可立即重新占用。
+        let next = RequestLogCapture::new(path.clone()).unwrap();
+        assert_eq!(next.id, first);
+        drop(inherited);
+        let probe = open_log_lock(&path, &format!("capture-{first}")).unwrap();
+        assert!(fs2::FileExt::try_lock_exclusive(&probe).is_err());
+        drop((next, other));
+    }
+
+    #[test]
+    fn shared_log_honors_foreign_capture_and_serializes_append_with_replace() {
+        const TEST: &str = "request_log::tests::shared_log_honors_foreign_capture_and_serializes_append_with_replace";
+        if let Some(path) = std::env::var_os("CPP_LOG_ROTATION_CHILD").map(PathBuf::from) {
+            let capture = RequestLogCapture::new(path.clone()).unwrap();
+            std::fs::write(&path, b"old\n".repeat(600_000)).unwrap();
+            std::fs::write(path.with_added_extension("ready"), []).unwrap();
+            wait_for(&path.with_added_extension("appended"));
+            let contents = std::fs::read(&path).unwrap();
+            assert!(contents.len() as u64 > MAX_LOG_BYTES);
+            capture.commit(&capture_snapshot(&path, &contents).unwrap()).unwrap();
+            return;
+        }
+        if let Some(path) = std::env::var_os("CPP_LOG_APPEND_CHILD").map(PathBuf::from) {
+            wait_for(&path.with_added_extension("ready"));
+            append_request_log_at(&path, &entry("before")).unwrap();
+            let contents = std::fs::read(&path).unwrap();
+            assert!(contents.len() as u64 > MAX_LOG_BYTES);
+            let capture = RequestLogCapture::new(path.clone()).unwrap();
+            capture.commit(&capture_snapshot(&path, &contents).unwrap()).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), contents.len() as u64);
+            std::fs::write(path.with_added_extension("appended"), []).unwrap();
+            wait_for(&path.with_added_extension("copied"));
+            let probe = open_log_lock(&path, "lock").unwrap();
+            let error = fs2::FileExt::try_lock_exclusive(&probe).unwrap_err();
+            assert_eq!(error.raw_os_error(), fs2::lock_contended_error().raw_os_error());
+            std::fs::write(path.with_added_extension("contended"), []).unwrap();
+            append_request_log_at(&path, &entry("after")).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let spawn = |role: &str| std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"]).env(role, &path).spawn().unwrap();
+        let mut rotate = spawn("CPP_LOG_ROTATION_CHILD");
+        let mut append = spawn("CPP_LOG_APPEND_CHILD");
+        let results = [rotate.wait().unwrap(), append.wait().unwrap()];
+        assert!(results.iter().all(|status| status.success()));
+        assert!(std::fs::metadata(&path).unwrap().len() < MAX_LOG_BYTES);
+        let entries = read_request_logs_at(&path, 10).unwrap();
+        assert_eq!(entries.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["after", "before"]);
+        // 子进程退出后，即使槽位记录还在，也不再阻止普通轮转。
+        std::fs::write(&path, b"old\n".repeat(600_000)).unwrap();
+        append_request_log_at(&path, &entry("ordinary")).unwrap();
+        assert!(std::fs::metadata(path).unwrap().len() <= KEEP_LOG_BYTES);
+    }
+
+    pub(super) fn wait_for(path: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !path.exists() {
+            assert!(std::time::Instant::now() < deadline, "timeout: {path:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn captured_rotation_keeps_every_concurrent_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let retention = RequestLogCapture::new(path.clone()).unwrap();
+        let other_capture = RequestLogCapture::new(path.clone()).unwrap();
+        let padding = "p".repeat(64 * 1024);
+        let ids: Vec<_> = (0..40).map(|index| format!("before-{index}")).collect();
+        for id in &ids {
+            let mut item = entry(id);
+            item.relay_name = padding.clone();
+            append_request_log_at(&path, &item).unwrap();
+        }
+        let contents = std::fs::read(&path).unwrap();
+        assert!(contents.len() as u64 > MAX_LOG_BYTES);
+        let snapshot = capture_snapshot(&path, &contents).unwrap();
+        for index in 0..40 {
+            let mut item = entry(&format!("after-{index}"));
+            item.relay_name = padding.clone();
+            append_request_log_at(&path, &item).unwrap();
+        }
+        assert_eq!(read_request_logs_at(&path, 100).unwrap().len(), 80);
+        assert!(!retention.commit(&snapshot).unwrap(), "等待另一采集器时不忙轮询");
+        assert_eq!(read_request_logs_at(&path, 100).unwrap().len(), 80);
+        assert!(other_capture.commit(&snapshot).unwrap());
+        let retained = read_request_logs_at(&path, 100).unwrap();
+        assert_eq!(retained.len(), 40);
+        assert_eq!(
+            retained.iter().filter(|row| row.id.starts_with("after-")).count(),
+            40
+        );
+        let contents = std::fs::read(&path).unwrap();
+        let snapshot = capture_snapshot(&path, &contents).unwrap();
+        assert!(!retention.commit(&snapshot).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), contents.len() as u64);
+        assert!(!other_capture.commit(&snapshot).unwrap());
+        assert!(std::fs::metadata(&path).unwrap().len() <= KEEP_LOG_BYTES);
+        drop(other_capture);
+        drop(retention);
+        for index in 0..32 {
+            let mut item = entry(&format!("ordinary-{index}"));
+            item.relay_name = padding.clone();
+            append_request_log_at(&path, &item).unwrap();
+        }
+        assert!(std::fs::metadata(&path).unwrap().len() <= MAX_LOG_BYTES);
+        assert_eq!(read_request_logs_at(&path, 1).unwrap()[0].id, "ordinary-31");
+        let _reopened = RequestLogCapture::new(path.clone()).unwrap();
+        for index in 0..40 {
+            let mut item = entry(&format!("reopened-{index}"));
+            item.relay_name = padding.clone();
+            append_request_log_at(&path, &item).unwrap();
+        }
+        assert!(std::fs::metadata(&path).unwrap().len() > MAX_LOG_BYTES);
+        assert_eq!(
+            read_request_logs_at(&path, 100).unwrap().iter()
+                .filter(|row| row.id.starts_with("reopened-")).count(),
+            40
+        );
+    }
+
+    fn capture_snapshot(path: &Path, contents: &[u8]) -> Option<RequestLogSnapshot> {
+        let _guard = lock_request_log().unwrap();
+        let lock = lock_request_log_file(path).unwrap();
+        RequestLogSnapshot::new(path, &lock, &std::fs::File::open(path).unwrap(), contents).unwrap()
+    }
+
+    #[test]
+    fn replacement_log_requires_each_collector_to_commit_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let first = RequestLogCapture::new(path.clone()).unwrap();
+        let second = RequestLogCapture::new(path.clone()).unwrap();
+        let old = b"old\n".repeat(800_000);
+        let new = b"new\n".repeat(800_000);
+        std::fs::write(&path, &old).unwrap();
+        first.commit(&capture_snapshot(&path, &old).unwrap()).unwrap();
+        crate::settings::atomic_write(&path, &new).unwrap();
+        let snapshot = capture_snapshot(&path, &new).unwrap();
+        second.commit(&snapshot).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), new.len() as u64);
+        first.commit(&snapshot).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() <= KEEP_LOG_BYTES);
+    }
+
+    #[test]
+    fn captured_rotation_refuses_rewritten_or_cleared_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let retention = RequestLogCapture::new(path.clone()).unwrap();
+        let padding = "p".repeat(64 * 1024);
+        let ids: Vec<_> = (0..40).map(|index| format!("entry-{index}")).collect();
+        for id in &ids {
+            let mut item = entry(id);
+            item.relay_name = padding.clone();
+            append_request_log_at(&path, &item).unwrap();
+        }
+        let contents = std::fs::read(&path).unwrap();
+        let snapshot = capture_snapshot(&path, &contents).unwrap();
+        let mut rewritten = contents;
+        let start = snapshot.len as usize - snapshot.anchor.len();
+        let position = start + snapshot.anchor.iter().position(|byte| *byte == b'p').unwrap();
+        rewritten[position] = b'q';
+        std::fs::write(&path, &rewritten).unwrap();
+        assert!(retention.commit(&snapshot).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), rewritten.len() as u64);
+        clear_request_logs_at(&path).unwrap();
+        rewritten[position] = b'p';
+        std::fs::write(&path, &rewritten).unwrap();
+        assert!(retention.commit(&snapshot).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), rewritten.len() as u64);
+        assert!(capture_snapshot(&path, b"{").is_none());
+    }
+
+    #[test]
+    fn prolonged_capture_failure_bounds_log_and_marks_missing_prefix() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let _retention = RequestLogCapture::new(path.clone()).unwrap();
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.seek(SeekFrom::Start(MAX_CAPTURE_LOG_BYTES - 1)).unwrap();
+        file.write_all(b"\n").unwrap();
+        drop(file);
+        append_request_log_at(&path, &entry("still-recorded")).unwrap();
+        let contents = std::fs::read(&path).unwrap();
+        let header = contents.split(|byte| *byte == b'\n').next().unwrap();
+        let gap: Value = serde_json::from_slice(header).unwrap();
+        assert!(gap["captureGapBeforeMs"].as_u64().unwrap() > 0);
+        assert!(contents.len() < KEEP_LOG_BYTES as usize);
+        assert_eq!(read_request_logs_at(&path, 1).unwrap()[0].id, "still-recorded");
     }
 
     #[test]
@@ -1592,6 +2774,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn trimming_preserves_custom_windows_acl() {
+        check_windows_log_acl("/inheritance:r");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trimming_preserves_inheritable_windows_acl() {
+        check_windows_log_acl("/inheritance:e");
+    }
+
+    #[cfg(windows)]
+    fn check_windows_log_acl(inheritance: &str) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(REQUEST_LOG_FILE);
         let filler = format!("{}\n", serde_json::to_string(&entry("filler")).unwrap());
@@ -1602,7 +2795,7 @@ mod tests {
         .unwrap();
         let configured = std::process::Command::new("icacls")
             .arg(&path)
-            .args(["/inheritance:r", "/grant:r", "*S-1-5-11:(F)"])
+            .args([inheritance, "/grant:r", "*S-1-5-11:(F)"])
             .output()
             .unwrap();
         assert!(configured.status.success(), "failed to configure test ACL");
@@ -1614,6 +2807,7 @@ mod tests {
 
         append_request_log_at(&path, &entry("trigger")).unwrap();
 
+        assert!(std::fs::metadata(&path).unwrap().len() <= MAX_LOG_BYTES);
         let after = std::process::Command::new("icacls")
             .arg(&path)
             .output()
@@ -1639,6 +2833,11 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        crate::settings::atomic_write_stream(&path, |file| {
+            use std::io::Write;
+            assert_eq!(file.metadata()?.permissions().mode() & 0o077, 0);
+            file.write_all(&std::fs::read(&path)?)
+        }, true).unwrap();
 
         append_request_log_at(&path, &entry("trigger")).unwrap();
 
@@ -1803,5 +3002,63 @@ mod tests {
         assert_eq!(usage.output_tokens, 5);
         assert_eq!(usage.cached_tokens, 4);
         assert!(usage_from_body_bytes(b"not-json").is_none());
+    }
+
+    #[tokio::test]
+    async fn cancel_live_request_wakes_wait_cancelled_and_cleans_up_on_finish() {
+        let _guard = request_log_test_guard();
+        let entry = RequestLogEntry {
+            id: "live-cancel-test-1".to_string(),
+            timestamp_ms: 1,
+            started_at_ms: 1,
+            duration_ms: 0,
+            method: "POST".to_string(),
+            path: "/v1/responses".to_string(),
+            status_code: 0,
+            success: false,
+            stream: true,
+            model: "gpt-5".to_string(),
+            thread_id: None,
+            upstream_model: "gpt-5".to_string(),
+            relay_id: "r1".to_string(),
+            relay_name: "Relay".to_string(),
+            wire_api: "Responses".to_string(),
+            attempts: 1,
+            auto_retries: 0,
+            retry_reasons: Vec::new(),
+            attempt_details: Vec::new(),
+            first_token_ms: None,
+            upstream_started_at_ms: None,
+            usage: None,
+            estimated_output_tokens: None,
+            error: None,
+            phase: Some("waiting".to_string()),
+            state: Some("running".to_string()),
+            agent: None,
+            request_body_bytes: None,
+            inline_image_count: None,
+            inline_image_bytes: None,
+            payload_shrunk: None,
+            route: None,
+            purpose: None,
+            locally_rejected: false,
+            context_summary: None,
+            final_response_evidence: None,
+            final_response_id: None,
+            cache_hit_ratio: None,
+            stream_outcome: None,
+        };
+        start_request(&entry);
+        let waiter = tokio::spawn(async move {
+            wait_cancelled(Some("live-cancel-test-1")).await;
+        });
+        assert!(cancel_live_request("live-cancel-test-1"));
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("wait_cancelled should wake promptly")
+            .unwrap();
+        assert!(!cancel_live_request("missing-id"));
+        finish_request(&entry);
+        assert!(!cancel_live_request("live-cancel-test-1"));
     }
 }

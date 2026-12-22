@@ -39,16 +39,28 @@ test("社区拓展不能替换已装的官方 / 精选版本时，安装确认�
   assert.match(backend, /if channel == CHANNEL_COMMUNITY \{\s*if let Some\(existing\) = state\.installs\.get\(&id\)\.filter\(\|record\| record\.channel != CHANNEL_COMMUNITY\)/);
 });
 
+test("社区和精选重装保留同源拓展现有开关，首次安装默认启用", () => {
+  for (const file of ["./CommunityExtensionsPanel.tsx", "./CuratedPackages.tsx"]) {
+    assert.match(read(file), /<InstallDialog initialEnabled=\{installedCards\.find\(prepared\)\?\.enabled\}/);
+  }
+  const dialog = functionSource(read("./CommunityExtensionsPanel.tsx"), "InstallDialog");
+  assert.match(dialog, /initialEnabled = true/);
+  assert.match(dialog, /const \[enable, setEnable\] = useState\(initialEnabled\)/);
+});
+
 test("「版本已存在」按后端的 errorCode 判断，不匹配中文错误文案", () => {
   const body = functionSource(read("./ExtensionPublishDialog.tsx"), "ExtensionPublishDialog");
-  assert.match(body, /const versionTaken = result\?\.errorCode === "version_taken";/);
+  assert.match(body, /if \(result\.errorCode === "version_taken"\) setTaken\(/);
+  assert.match(body, /const versionTaken = taken\?\.version === version\.trim\(\) && taken\.repo === repoName\.trim\(\)\.toLowerCase\(\)/);
+  assert.match(body, /const canPublish = .*&& !versionTaken && !locked/);
+  assert.doesNotMatch(body, /request.*"bump"/);
   assert.doesNotMatch(body, /已经有 v/);
   const backend = read("../../../crates/codex-plus-core/src/extension_publish.rs");
   assert.match(backend, /error\.downcast_ref::<VersionTaken>\(\)\.map\(\|_\| "version_taken"\)/);
 });
 
 test("拓展列表的小细节：头像懒加载、提示行带 role、dsh 复制有反馈", () => {
-  assert.match(read("./ExtensionCard.tsx"), /<img alt="" className="ext-row-avatar" decoding="async" loading="lazy" onError=\{\(\) => setFailed\(true\)\} referrerPolicy="no-referrer" src=\{src\} \/>/);
+  assert.match(read("./ExtensionCard.tsx"), /<img\s+alt=""\s+className="ext-row-avatar"\s+data-loading=\{status !== "loaded" \? "true" : undefined\}\s+decoding="async"\s+loading="lazy"\s+onError=\{\(\) => setStatus\("failed"\)\}\s+onLoad=\{\(\) => setStatus\("loaded"\)\}\s+referrerPolicy="no-referrer"\s+src=\{src\}\s*\/>/);
   for (const file of ["./CommunityExtensionsPanel.tsx", "./CuratedPackages.tsx", "./MyPublishedPanel.tsx"]) {
     const source = read(file);
     assert.match(source, /className="community-ext-notice is-error" role="alert"/, file);
