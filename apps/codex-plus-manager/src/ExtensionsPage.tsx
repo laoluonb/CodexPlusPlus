@@ -362,18 +362,12 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, market
 }) {
   const codexHost = host === "codex";
   const [importing, setImporting] = useState(false);
-  const importZip = async (file?: File) => {
+  const importZip = async (bundled = false) => {
     if (importing) return;
     setImporting(true);
     try {
-      if (file && file.size > 12 * 1024 * 1024) throw new Error(t("ZIP 文件不能超过 12 MiB"));
-      const archive = file ? await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
-        reader.onerror = () => reject(new Error(t("无法读取 ZIP 文件")));
-        reader.readAsDataURL(file);
-      }) : null;
-      const id = await invoke<string>("import_local_extension", { archive });
+      const id = await invoke<string | null>("import_local_extension", { bundled });
+      if (!id) return;
       setSearch("");
       await actions.refreshUserScriptInventory();
       void actions.showMessage(t("拓展已导入"), `${id} · ${t("请在本地列表中启用可信拓展。")}`, "ok");
@@ -608,16 +602,10 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, market
           />
           <ExtensionsHero host={host} onHostChange={onHostChange} onOpenPluginMarket={onOpenPluginMarket} />
           {codexPane === "local" && <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-            <input hidden id="codex-local-extension-zip" type="file" accept=".zip,application/zip" disabled={importing}
-              onChange={event => {
-                const file = event.currentTarget.files?.[0];
-                event.currentTarget.value = "";
-                if (file) void importZip(file);
-              }} />
             <button className="cx-secondary" type="button" disabled={importing}
-              onClick={() => document.getElementById("codex-local-extension-zip")?.click()}>{t("导入拓展 ZIP")}</button>
+              onClick={() => void importZip()}>{t("导入拓展 ZIP")}</button>
             {!scripts.some(script => script.package?.id === "relay-account-balance") &&
-              <button className="cx-secondary" type="button" disabled={importing} onClick={() => void importZip()}>{t("安装中转站余额与模型用量")}</button>}
+              <button className="cx-secondary" type="button" disabled={importing} onClick={() => void importZip(true)}>{t("安装中转站余额与模型用量")}</button>}
             <small>{t("仅导入到本机，默认关闭。启用后拓展可运行本地代码。")}</small>
           </div>}
         </div>

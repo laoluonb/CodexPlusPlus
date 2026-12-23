@@ -353,20 +353,45 @@ mod tests {
 }
 
 #[tauri::command]
-pub async fn import_local_extension(archive: Option<String>) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        use base64::Engine as _;
-        let bytes = match archive {
-            None => include_bytes!("../relay-account-balance.zip").to_vec(),
-            Some(encoded) if encoded.len() <= 16 * 1024 * 1024 => base64::engine::general_purpose::STANDARD
-                .decode(encoded).map_err(|_| "无法读取 ZIP 文件".to_owned())?,
-            Some(_) => return Err("ZIP 文件不能超过 12 MiB".into()),
+pub async fn import_local_extension(window: tauri::WebviewWindow, bundled: bool) -> Result<Option<String>, String> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return Err("forbidden".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
+        use std::io::Read as _;
+        let bytes = if bundled {
+            include_bytes!("../relay-account-balance.zip").to_vec()
+        } else {
+            use tauri_plugin_dialog::{DialogExt, FilePath};
+            let selected = window.dialog().file().set_parent(&window)
+                .add_filter("Codex++ 拓展 ZIP", &["zip"]).blocking_pick_file();
+            let path = match selected {
+                None => return Ok(None),
+                Some(FilePath::Path(path)) => path,
+                _ => return Err("无法读取所选 ZIP 文件".into()),
+            };
+            if !path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+                return Err("请选择 ZIP 文件".into());
+            }
+            let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+            if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+                return Err("所选路径不是普通文件".into());
+            }
+            if file.metadata().map_err(|e| e.to_string())?.len() > 12 * 1024 * 1024 {
+                return Err("ZIP 文件不能超过 12 MiB".into());
+            }
+            let mut bytes = Vec::new();
+            file.take(12 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            if bytes.len() > 12 * 1024 * 1024 {
+                return Err("ZIP 文件不能超过 12 MiB".into());
+            }
+            bytes
         };
         let manager = codex_plus_core::user_scripts::default_user_script_manager();
         let parent = manager.user_dir().parent().ok_or("没有本地拓展目录")?;
         std::fs::create_dir_all(manager.user_dir()).map_err(|e| e.to_string())?;
         let stage = tempfile::Builder::new().prefix(".extension-import-").tempdir_in(parent).map_err(|e| e.to_string())?;
         codex_plus_core::extension_discovery::import_zip_disabled(&manager, &bytes, stage.path())
-            .map_err(|e| format!("{e:#}"))
+            .map(Some).map_err(|e| format!("{e:#}"))
     }).await.map_err(|e| e.to_string())?
 }

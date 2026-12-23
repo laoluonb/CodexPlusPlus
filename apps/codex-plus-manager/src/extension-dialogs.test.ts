@@ -30,6 +30,17 @@ test("四个拓展弹窗都走 useModalShell：焦点圈在卡片里、Esc 可�
   }
 });
 
+test("本地拓展 ZIP 导入使用桌面原生文件选择器", () => {
+  const page = read("./ExtensionsPage.tsx");
+  const backend = read("../src-tauri/src/extension_creator_commands.rs");
+  assert.match(page, /invoke<string \| null>\("import_local_extension", \{ bundled \}\)/);
+  assert.match(page, /onClick=\{\(\) => void importZip\(\)\}>\{t\("导入拓展 ZIP"\)\}/);
+  assert.doesNotMatch(page, /codex-local-extension-zip|type="file"/);
+  assert.match(backend, /window\.dialog\(\)\.file\(\)\.set_parent\(&window\)/);
+  assert.match(backend, /add_filter\("Codex\+\+ 拓展 ZIP", &\["zip"\]\)\.blocking_pick_file\(\)/);
+  assert.match(backend, /Some\(FilePath::Path\(path\)\)/);
+});
+
 test("社区拓展不能替换已装的官方 / 精选版本时，安装确认框只给「关闭」", () => {
   const body = functionSource(read("./CommunityExtensionsPanel.tsx"), "InstallDialog");
   // 与后端 extension_discovery.rs 的拒绝条件一致。
