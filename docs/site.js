@@ -1,4 +1,4 @@
-const repository = "laoluonb/CodexPlusPlus";
+const repository = "BigPizzaV3/CodexPlusPlus";
 const releasesUrl = `https://github.com/${repository}/releases/latest`;
 
 const translations = {
@@ -385,7 +385,11 @@ const updateRepositoryStats = async () => {
 };
 
 // 与管理工具共用远端清单，不保留需要单独维护的品牌名单或图片映射。
-const sponsorSources = [];
+const sponsorSources = [
+  "https://ads.codexpp.cc/ads.json",
+  "https://raw.githubusercontent.com/BigPizzaV3/Ad-List/main/ads.json",
+  "https://cdn.jsdelivr.net/gh/BigPizzaV3/Ad-List@main/ads.json",
+];
 
 const sponsorUrl = (value, sourceUrl) => {
   if (typeof value !== "string" || !value.trim()) return "";

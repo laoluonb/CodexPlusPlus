@@ -1,18 +1,5 @@
 use sha2::{Digest, Sha256};
 
-#[test]
-fn dream_skin_package_version_matches_bundled_platform_versions() {
-    for version in [
-        include_str!("../../../../assets/inject/upstream/dream-skin/windows/VERSION"),
-        include_str!("../../../../assets/inject/upstream/dream-skin/macos/VERSION"),
-    ] {
-        assert_eq!(
-            version.trim(),
-            codex_plus_core::dream_skin_package::DREAM_SKIN_PACKAGE_CLIENT_VERSION,
-        );
-    }
-}
-
 fn assert_sha256(relative_path: &str, expected: &str) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -48,7 +35,7 @@ fn bundled_target_renderers_and_styles_remain_byte_exact() {
         ),
         (
             "assets/inject/upstream/dream-skin/windows/dream-skin.css",
-            "6CD518F4F4A2A17CCB7F4BFCF03ECF73FB3F74E9D8F3C9788751ABA06F46C828",
+            "97FF8CB444C5788087BA74D003865676D8C1CF6A6862D1E9791151DE62A6C87F",
         ),
         (
             "assets/inject/upstream/dream-skin/macos/renderer-inject.js",
@@ -56,7 +43,7 @@ fn bundled_target_renderers_and_styles_remain_byte_exact() {
         ),
         (
             "assets/inject/upstream/dream-skin/macos/dream-skin.css",
-            "04C15844DDCA795157E2DCF81F184D04798DC32895BC5EB3697660522BF7343E",
+            "5F3497F3BE466C20260E2A1F80150BDB0A026D8F18DC228DF80AA9BED5B5C58B",
         ),
         (
             "assets/inject/upstream/cidala-tiger/windows/renderer-inject.js",

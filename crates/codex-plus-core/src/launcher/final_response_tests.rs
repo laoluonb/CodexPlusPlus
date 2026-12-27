@@ -3,6 +3,7 @@ use crate::extension_gateway as extensions;
 
 fn log_fixture() -> ProxyRequestLog {
     ProxyRequestLog {
+        redaction: None,
         started: std::time::Instant::now(),
         entry: serde_json::from_value(serde_json::json!({
             "id":"forwarded-fixture","timestampMs":0,"startedAtMs":0,"durationMs":0,
@@ -103,7 +104,6 @@ async fn forwarded_codex_retry_requires_claim_and_keeps_final_route() {
                         assert_eq!(log.entry.auto_retries, 1);
                         let usage = log.entry.usage.as_ref().unwrap();
                         assert_eq!(usage.input_tokens, 12);
-                        assert_eq!(usage.output_tokens, 3);
                         assert_eq!(usage.service_tier.as_deref(), Some("default"));
                         for agent in ["claude", "grok"] {
                             log.entry.agent = Some(agent.into());

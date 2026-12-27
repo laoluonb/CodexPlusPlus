@@ -5,18 +5,7 @@ use std::sync::{Mutex, OnceLock};
 static LOGGED_EXPLICIT_CODEX_HOME_PATHS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 pub fn default_codex_home_dir() -> PathBuf {
-    let configured_home = || {
-        crate::settings::SettingsStore::default()
-            .load()
-            .ok()
-            .map(|settings| PathBuf::from(settings.codex_home_path))
-            .filter(|path| path.is_absolute() && path.is_dir())
-    };
-    let Some(path) = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .filter(|path| codex_home_env_dir_is_explicit(path))
-        .or_else(configured_home)
-    else {
+    let Some(path) = std::env::var_os("CODEX_HOME").map(PathBuf::from) else {
         return default_user_codex_home_dir();
     };
     if !codex_home_env_dir_is_explicit(&path) {
@@ -94,13 +83,15 @@ pub fn ensure_safe_recursive_removal(target: &Path, codex_home: &Path) -> anyhow
         anyhow::bail!("拒绝删除文件系统根目录：{}", target.display());
     }
     let home = normalize_for_comparison(codex_home);
-    if target == home {
+    let target_cmp = fold_case_for_comparison(&target);
+    let home_cmp = fold_case_for_comparison(&home);
+    if target_cmp == home_cmp {
         anyhow::bail!(
             "拒绝递归删除 CODEX_HOME 本身（{}）——这会连同全部会话历史一起丢失",
             target.display()
         );
     }
-    if home.starts_with(&target) {
+    if home_cmp.starts_with(&target_cmp) {
         anyhow::bail!(
             "拒绝删除 CODEX_HOME 的祖先目录 {}（CODEX_HOME = {}）",
             target.display(),
@@ -114,6 +105,27 @@ fn is_filesystem_root(path: &Path) -> bool {
     path.has_root() && path.parent().is_none()
 }
 
+fn strip_verbatim_prefix_for_comparison(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn fold_case_for_comparison(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn fold_case_for_comparison(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 /// 规范化到可比较的形态。
 ///
 /// 关键点：**必须两边用同一种方式规范化**。如果待删路径能 canonicalize、而 home
@@ -123,14 +135,15 @@ fn is_filesystem_root(path: &Path) -> bool {
 /// 所以先 canonicalize **最深的已存在祖先**，再把剩下还不存在的部分按词法拼回去。
 /// 这样无论路径存在与否，结果都稳定在同一形态；`..` 也在词法阶段消掉。
 pub(crate) fn normalize_for_comparison(path: &Path) -> PathBuf {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
+    let stripped_input = strip_verbatim_prefix_for_comparison(path);
+    let absolute = if stripped_input.is_absolute() {
+        stripped_input
     } else {
         std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
+            .map(|cwd| cwd.join(&stripped_input))
+            .unwrap_or(stripped_input)
     };
-    let lexical = lexically_normalize(&absolute);
+    let lexical = strip_verbatim_prefix_for_comparison(&lexically_normalize(&absolute));
     if is_filesystem_root(&lexical) {
         return lexical;
     }
@@ -140,7 +153,7 @@ pub(crate) fn normalize_for_comparison(path: &Path) -> PathBuf {
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     loop {
         if let Ok(canonical) = ancestor.canonicalize() {
-            let mut result = canonical;
+            let mut result = strip_verbatim_prefix_for_comparison(&canonical);
             for component in tail.iter().rev() {
                 result.push(component);
             }

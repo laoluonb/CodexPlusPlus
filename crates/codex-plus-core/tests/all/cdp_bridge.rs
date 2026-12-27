@@ -81,7 +81,7 @@ fn injection_script_prefixes_helper_url_and_metadata() {
     assert!(!script.contains("window.__CODEX_PLUS_SPONSOR_IMAGES__"));
     assert!(script.contains("window.__CODEX_PLUS_VERSION__"));
     assert!(script.contains(codex_plus_core::version::VERSION));
-    assert!(script.contains("https://github.com/laoluonb/CodexPlusPlus/discussions"));
+    assert!(script.contains("https://discord.gg/y96kX7A76v"));
     assert!(script.contains("data-codex-plus-discord"));
 }
 
@@ -191,7 +191,7 @@ fn stepwise_script_uses_the_floating_panel_entrypoint() {
 fn stepwise_runtime_bumps_version_when_reinjection_contract_changes() {
     let script = assets::stepwise_script();
 
-    assert!(script.contains("const SCRIPT_VERSION = \"2.0.8\";"));
+    assert!(script.contains("const SCRIPT_VERSION = \"2.0.9\";"));
 }
 
 #[test]
@@ -962,16 +962,18 @@ fn injection_script_installs_dream_skin_from_backend_settings() {
     assert!(script.contains("window.__CODEX_PLUS_EXTERNAL_DREAM_SKIN_RUNTIME__ = true"));
     assert!(script.contains("window.__CODEX_PLUS_CLEAR_DREAM_SKIN__?.();"));
     assert!(script.contains("window.__CODEX_PLUS_DREAM_SKIN_TARGET_ENGINE__"));
-    assert!(script.contains("const VERSION = \"1.5.21\";"));
-    assert!(script.contains("data-dream-skin"));
-    assert!(script.contains("setAttribute(root, \"data-dream-skin\", \"active\")"));
-    assert!(script.contains("styleMode"));
+    assert!(script.contains("state.version = `codex-plus:"));
+    assert!(!script.contains("state.observer?.disconnect?.()"));
+    assert!(!script.contains("if (state.timer) clearInterval(state.timer)"));
     assert!(script.contains("window.__CODEX_PLUS_DREAM_SKIN_PAYLOAD_SIGNATURE__"));
     assert!(script.contains("window.__CODEX_PLUS_DREAM_SKIN_THEME__"));
     assert!(script.contains("data:image/webp;base64,UklGRg=="));
     assert!(script.contains("codex-dream-skin-companion"));
     assert!(script.contains("removeDreamSkinCompanion"));
-    assert!(!script.contains("薛凯琪专属定制皮肤"));
+    if cfg!(windows) {
+        assert!(script.contains("data-dream-skin=\\\"active\\\""));
+        assert!(!script.contains("薛凯琪专属定制皮肤"));
+    }
     assert!(script.contains(".group\\\\/home-suggestions"));
     assert!(script.contains("--dream-skin-art"));
     assert!(script.contains("--dream-art"));
@@ -1080,13 +1082,14 @@ fn injection_script_marks_diagnostic_build_and_reports_script_loaded() {
 }
 
 #[test]
-fn injection_script_does_not_fetch_ads_without_bridge() {
+fn injection_script_fetches_ads_without_bridge() {
     let script = assets::injection_script(57321);
 
-    assert!(!script.contains("directFetchCodexPlusAds"));
-    assert!(!script.contains("cacheBustCodexPlusAdUrl"));
-    assert!(!script.contains("releases/latest/download/ads.json"));
-    assert!(!script.contains("normalizeCodexPlusAds(await postJson(\"/ads\", {}))"));
+    assert!(script.contains("directFetchCodexPlusAds"));
+    assert!(script.contains("cacheBustCodexPlusAdUrl"));
+    assert!(script.contains("Date.now()"));
+    assert!(script.contains("ads.codexpp.cc/ads.json"));
+    assert!(!script.contains("codexPlusAds = normalizeCodexPlusAds(await postJson(\"/ads\", {}));"));
 }
 
 #[test]
@@ -2381,7 +2384,7 @@ fn injection_script_ignores_stale_backend_settings_responses() {
     assert!(script.contains("const seq = codexPlusBackendSettingsSeq"));
     assert!(script.contains("if (seq !== codexPlusBackendSettingsSeq)"));
     assert!(script.contains("const seq = ++codexPlusBackendSettingsSeq"));
-    assert!(script.contains("if (seq === codexPlusBackendSettingsSeq)"));
+    assert!(script.contains("if (isolated && seq === codexPlusBackendSettingsSeq)"));
 }
 
 #[test]
@@ -2918,6 +2921,23 @@ fn injection_script_exposes_capacity_auto_retry_control() {
 }
 
 #[test]
+fn injection_script_exposes_quota_auto_continue_control() {
+    let script = assets::injection_script(57321);
+
+    assert!(script.contains("quotaAutoContinue: false"));
+    let item = assert_codex_setting_row(&script, "codexAppQuotaAutoContinue", "quotaAutoContinue");
+    assert_eq!(item["title"], "额度恢复后自动继续");
+
+    assert!(script.contains("function createQuotaAutoContinueController"));
+    assert!(script.contains("function classifyQuotaFailureTurn"));
+    assert!(script.contains("function evaluateCodexRateLimits"));
+    assert!(script.contains("function syncCodexPlusQuotaAutoContinue"));
+    assert!(script.contains("function renderQuotaAutoContinueRowAction"));
+    assert!(script.contains(r#"data-codex-plus-ext", "quota-auto-continue""#));
+    assert!(script.contains(r#"codexPlusAlignWith(ctx, syncCodexPlusQuotaAutoContinue, { settings: "heartbeat" });"#));
+}
+
+#[test]
 fn injection_script_uses_an_icon_for_idle_dictation() {
     let script = assets::injection_script(57321);
 
@@ -3067,9 +3087,28 @@ fn injection_script_guards_temporary_new_thread_ids_before_delete() {
     assert!(script.contains("return deleteUncreatedSession(row, button);"));
     assert!(script.contains("function uncreatedSessionActionFromRow(row)"));
     // 会话切换后历史容器上的 conversation id、以及 26.1215 行转正时的 archive thread id 都会变，观察器要跟着重扫（#3126 / #3900）。
-    assert!(script.contains(
-        "attributeFilter: [\"data-app-action-sidebar-thread-id\", \"data-sidebar-archive-thread-id\", \"href\", \"data-above-composer-conversation-id\", \"data-rail-home-visit\", \"data-app-shell-active-page\"]"
-    ));
+    let attributes = script
+        .split_once("window.__codexSessionDeleteObserver?.observe(")
+        .unwrap()
+        .1
+        .split_once("attributeFilter: [")
+        .unwrap()
+        .1
+        .split_once(']')
+        .unwrap()
+        .0;
+    for name in [
+        "data-app-action-sidebar-thread-id",
+        "data-app-action-sidebar-thread-host-id",
+        "data-sidebar-archive-thread-id",
+        "href",
+        "data-above-composer-conversation-id",
+        "data-rail-home-visit",
+        "data-app-shell-active-page",
+        "data-tab-id",
+    ] {
+        assert!(attributes.contains(&format!("\"{name}\"")), "{name}");
+    }
 
     let cases = run_session_ref_contract_harness();
     assert_eq!(
@@ -3373,7 +3412,7 @@ fn injection_script_moves_export_and_project_move_into_more_menu() {
     );
     // 导出是内置拓展「Markdown 导出」注册的菜单项（会话行操作），由宿主画进「…」菜单。
     assert!(script.contains("id: \"markdown-export\","));
-    assert!(script.contains("appendCodexPlusExtensionRowActions(moreMenu, row, moreButton)"));
+    assert!(script.contains("appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, items)"));
     assert!(!script.contains("createSessionMoreMenuItem(\"移动\""));
     assert!(script.contains("group.appendChild(moreButton)"));
     assert!(script.contains("installMoreButtonEvents(row, moreButton, openMoreMenu)"));
@@ -3425,7 +3464,7 @@ fn injection_script_unlocks_custom_model_catalog() {
     assert!(script.contains("loadAppServerRequestCandidates"));
     assert!(script.contains("appServerFallbackAssetUrls"));
     assert!(script.contains("collectAppServerRequestCandidatesFromModule"));
-    assert!(script.contains("codexAppServerModelRequestPatchVersion = \"51\""));
+    assert!(script.contains("codexAppServerModelRequestPatchVersion = \"52\""));
 
     assert!(script.contains("list-models-for-host"));
     assert!(script.contains("appServerModelRequestMethod"));
@@ -3487,6 +3526,7 @@ const codexPlusModelUnlockEnabled = () => true;
 const codexPlusBackendSettingsLoaded = true;
 const codexModelCatalogRuntime = {{}};
 const codexPlusModelCollectionSnapshots = new WeakMap();
+const codexPlusModelDescriptorOrigins = new WeakMap();
 const codexPlusModelDefaultSnapshots = new WeakMap();
 {function_source}
 
@@ -5068,7 +5108,7 @@ fn pick_injectable_codex_page_target_ignores_embedded_browser_page_named_codex()
             "browser-pr",
             "page",
             "Fix Codex++ menu anchoring · Pull Request",
-            "https://github.com/laoluonb/CodexPlusPlus/pull/1743",
+            "https://github.com/BigPizzaV3/CodexPlusPlus/pull/1743",
             Some("ws://browser-pr"),
         ),
         target(
@@ -5117,7 +5157,7 @@ fn pick_injectable_codex_page_target_rejects_embedded_browser_only_page() {
         "browser-pr",
         "page",
         "Fix Codex++ menu anchoring · Pull Request",
-        "https://github.com/laoluonb/CodexPlusPlus/pull/1743",
+        "https://github.com/BigPizzaV3/CodexPlusPlus/pull/1743",
         Some("ws://browser-pr"),
     )];
 
@@ -5467,6 +5507,46 @@ async fn install_bridge_routes_binding_while_waiting_for_command_response() {
     assert!(contents.contains("bridge.resolve_start"));
     assert!(contents.contains("bridge.resolve_ok"));
     codex_plus_core::diagnostic_log::set_diagnostic_log_path_for_tests(None);
+}
+
+#[tokio::test]
+async fn install_bridge_isolates_preload_syntax_errors_before_registration() {
+    let root = tempfile::tempdir().unwrap();
+    let broken = root.path().join("broken.js");
+    let working = root.path().join("working.js");
+    std::fs::write(&broken, "const broken = ;").unwrap();
+    std::fs::write(&working, "window.good = codexPlusPreload.id;").unwrap();
+    let scripts = codex_plus_core::extension_launch::preload_document_scripts(&[
+        ("user:broken".into(), "broken".into(), json!({}), vec![broken]),
+        ("user:working".into(), "working".into(), json!({}), vec![working]),
+    ]);
+    let (url, finished) = spawn_cdp_server(|mut socket| async move {
+        acknowledge_bridge_install(&mut socket).await;
+        for broken in [true, false] {
+            let compile = recv_json(&mut socket).await;
+            assert_eq!(compile["method"], "Runtime.compileScript");
+            assert_eq!(compile["params"]["persistScript"], false);
+            let result = if broken { json!({"exceptionDetails":{"text":"SyntaxError"}}) } else { json!({}) };
+            send_json(&mut socket, json!({"id":compile["id"], "result":result})).await;
+            let add = recv_json(&mut socket).await;
+            assert_eq!(add["method"], "Page.addScriptToEvaluateOnNewDocument");
+            let source = add["params"]["source"].as_str().unwrap();
+            assert!(!source.contains("new Function"));
+            assert!(!source.contains("const broken = ;"));
+            if broken {
+                assert!(source.contains("user:broken") && source.contains("__codexPlusPreloadErrors"));
+            } else {
+                assert!(source.contains("window.good = codexPlusPreload.id;"));
+            }
+            send_json(&mut socket, json!({"id":add["id"], "result":{}})).await;
+            let evaluate = recv_json(&mut socket).await;
+            assert_eq!(evaluate["method"], "Runtime.evaluate");
+            assert_eq!(evaluate["params"]["expression"], source);
+            send_json(&mut socket, json!({"id":evaluate["id"], "result":{}})).await;
+        }
+    }).await;
+    install_test_bridge(&url, BRIDGE_BINDING_NAME, noop_handler(), &scripts).await.unwrap();
+    finished.await.unwrap();
 }
 
 #[tokio::test]

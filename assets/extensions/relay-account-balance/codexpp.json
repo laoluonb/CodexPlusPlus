@@ -1,0 +1,18 @@
+{
+  "id": "relay-account-balance",
+  "name": "中转站余额与模型用量",
+  "version": "1.4.5",
+  "description": "标题栏查看账户余额、消费与分模型 Token 统计。支持 New API 兼容站点；会话错误或网络波动不会自动退出登录，Token 数量以 M 单位显示。",
+  "engines": {
+    "codexpp": 1
+  },
+  "renderer": [
+    "renderer.js"
+  ],
+  "permissions": {
+    "routes": []
+  },
+  "backend": {
+    "script": "backend/main.mjs"
+  }
+}

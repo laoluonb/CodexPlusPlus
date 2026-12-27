@@ -24,8 +24,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 #[cfg(windows)]
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ,
-    RegCloseKey, RegCreateKeyW, RegDeleteKeyW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW,
-    RegSetValueExW,
+    RRF_RT_REG_DWORD, RegCloseKey, RegCreateKeyW, RegDeleteKeyW, RegDeleteValueW, RegEnumValueW,
+    RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
@@ -43,9 +43,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-    ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindowLongPtrW, GetWindowLongW,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
+    SetForegroundWindow, SetWindowLongW, ShowWindow, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
@@ -68,25 +69,6 @@ pub fn request_process_close(process_id: u32) -> bool {
     };
     // SAFETY: hwnd 来自 EnumWindows 且已确认属于该进程；WM_CLOSE 无附加参数。
     unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
-}
-
-/// 结束一个进程树。
-///
-/// `force = false` 时**只**走 `WM_CLOSE`（不调用 taskkill）：`taskkill /T` 对 GUI
-/// 应用无效，混在一起只会让「优雅退出」变成静默失败。`force = true` 才用
-/// `taskkill /F /T` 兜底。
-#[cfg(windows)]
-pub fn close_process_tree(process_id: u32, force: bool) -> bool {
-    if !force {
-        return request_process_close(process_id);
-    }
-    use std::os::windows::process::CommandExt;
-    // taskkill 是控制台程序，不加 CREATE_NO_WINDOW 会从 GUI 进程里闪出黑色终端。
-    let output = std::process::Command::new("taskkill")
-        .args(["/PID", process_id.to_string().as_str(), "/T", "/F"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    matches!(output, Ok(output) if output.status.success())
 }
 
 #[cfg(windows)]
@@ -228,6 +210,219 @@ pub fn open_url(url: &str) -> anyhow::Result<()> {
             anyhow::bail!(
                 "无法打开链接（ShellExecuteW={code}）：{fallback_error}。请在系统设置中为 http/https 选择默认浏览器后重试"
             )
+        }
+    }
+}
+
+/// 校验 MSIX AUMID 形状（`<PackageFamilyName>!<AppId>`）并限制字符集，
+/// 防止拼装 `shell:AppsFolder\<AUMID>` 时出现路径穿越、空白或外壳元字符注入。
+pub fn validate_msix_aumid_for_shell_activation(aumid: &str) -> anyhow::Result<&str> {
+    let trimmed = aumid.trim();
+    anyhow::ensure!(
+        trimmed == aumid && !aumid.is_empty(),
+        "MSIX AUMID 不能为空或包含首尾空白"
+    );
+    let Some((family, app_id)) = aumid.split_once('!') else {
+        anyhow::bail!("MSIX AUMID 缺少 `!` 分隔符");
+    };
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && !part.contains("..")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    anyhow::ensure!(
+        valid_part(family) && valid_part(app_id),
+        "MSIX AUMID 包含非法字符"
+    );
+    Ok(aumid)
+}
+
+/// 构造 `shell:AppsFolder\<AUMID>` 激活目标（仅接受通过严格白名单校验的 AUMID）。
+pub fn build_shell_apps_folder_target(aumid: &str) -> anyhow::Result<String> {
+    let validated = validate_msix_aumid_for_shell_activation(aumid)?;
+    Ok(format!("shell:AppsFolder\\{validated}"))
+}
+
+/// 检查指定 PID 的进程令牌是否处于提权状态（`TokenElevation`）。
+#[cfg(windows)]
+fn process_token_is_elevated(process_id: u32) -> anyhow::Result<bool> {
+    use std::os::windows::io::FromRawHandle;
+    anyhow::ensure!(process_id != 0, "无效的进程 PID");
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }
+        .context("无法打开桌面外壳进程句柄")?;
+    anyhow::ensure!(!handle.is_invalid(), "桌面外壳进程句柄无效");
+    let _process_guard = HandleGuard(handle);
+    let mut token = HANDLE::default();
+    anyhow::ensure!(
+        unsafe { OpenProcessToken(handle, 0x0008, &mut token) } != 0,
+        "无法打开桌面外壳进程令牌：{}",
+        std::io::Error::last_os_error()
+    );
+    let _token_guard = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(token.0) };
+    // TokenElevation = 20，结构为单个 DWORD（TokenIsElevated）。
+    let mut is_elevated = 0_u32;
+    let mut returned = 0_u32;
+    anyhow::ensure!(
+        unsafe {
+            GetTokenInformation(
+                token,
+                20,
+                (&mut is_elevated as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+                &mut returned,
+            )
+        } != 0
+            && returned as usize == std::mem::size_of::<u32>(),
+        "无法读取桌面外壳进程提权状态：{}",
+        std::io::Error::last_os_error()
+    );
+    Ok(is_elevated != 0)
+}
+
+/// 确认当前会话的桌面外壳（`explorer.exe`）存在且处于普通（非提权）权限。
+///
+/// 在内置 Administrator 或关闭 UAC 的系统上，桌面 `explorer.exe` 自身也处于提权态，
+/// 委托给它同样无法激活 Store / MSIX 应用；此时必须明确返回错误以保留准确诊断。
+#[cfg(windows)]
+fn ensure_non_elevated_desktop_shell() -> anyhow::Result<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
+    let hwnd = unsafe { GetShellWindow() };
+    anyhow::ensure!(
+        !hwnd.is_invalid(),
+        "当前会话没有可用的桌面外壳窗口（explorer.exe 未运行）"
+    );
+    let mut pid = 0_u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    anyhow::ensure!(pid != 0, "无法确定桌面外壳进程 PID");
+    if let Some(image_path) = query_process_image_path(pid) {
+        let is_explorer = image_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"));
+        anyhow::ensure!(is_explorer, "桌面外壳进程不是 explorer.exe，已拒绝委托激活");
+    }
+    let desktop_elevated = process_token_is_elevated(pid)?;
+    anyhow::ensure!(
+        !desktop_elevated,
+        "桌面外壳（explorer.exe）同样处于管理员权限，无法以普通权限委托激活 Store 应用"
+    );
+    Ok(pid)
+}
+
+#[cfg(windows)]
+fn resolve_system_explorer_path() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .map(|root| root.join("explorer.exe"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("explorer.exe"))
+}
+
+/// 通过标准 Windows 桌面外壳自动化接口（`IShellWindows` → `SWC_DESKTOP` →
+/// `IShellDispatch2::ShellExecute`）向已运行的普通权限 `explorer.exe` 委托打开目标。
+#[cfg(windows)]
+fn shell_execute_via_desktop_com(target: &str) -> anyhow::Result<()> {
+    use windows::Win32::System::Com::{CLSCTX_ALL, IDispatch, IServiceProvider};
+    use windows::Win32::UI::Shell::{
+        IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellView, IShellWindows,
+        SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{BSTR, VARIANT};
+
+    struct CoUninitGuard(bool);
+    impl Drop for CoUninitGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    unsafe {
+        let coinit = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninitialize = coinit.is_ok();
+        coinit
+            .ok()
+            .or_else(|error| {
+                const RPC_E_CHANGED_MODE: i32 = -2147417850;
+                if error.code().0 == RPC_E_CHANGED_MODE {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            })
+            .context("初始化桌面外壳委托 COM 套件失败")?;
+        let _co_guard = CoUninitGuard(should_uninitialize);
+
+        let shell_windows: IShellWindows =
+            CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)
+                .context("创建 ShellWindows COM 实例失败")?;
+        let empty = VARIANT::default();
+        // CSIDL_DESKTOP = 0（与 Raymond Chen 公开示例一致）。
+        let desktop_location = VARIANT::from(0_i32);
+        let mut hwnd = 0_i32;
+        let desktop_dispatch: IDispatch = shell_windows
+            .FindWindowSW(&desktop_location, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)
+            .context("查询桌面外壳窗口（SWC_DESKTOP）失败")?;
+        let service_provider: IServiceProvider = desktop_dispatch
+            .cast()
+            .context("获取桌面外壳 IServiceProvider 失败")?;
+        let shell_browser: IShellBrowser = service_provider
+            .QueryService(&SID_STopLevelBrowser)
+            .context("获取桌面外壳 IShellBrowser 失败")?;
+        let shell_view: IShellView = shell_browser
+            .QueryActiveShellView()
+            .context("获取桌面活动视图失败")?;
+        let background: IDispatch = shell_view
+            .GetItemObject(SVGIO_BACKGROUND)
+            .context("获取桌面背景对象失败")?;
+        let folder_view: IShellFolderViewDual = background
+            .cast()
+            .context("获取桌面 IShellFolderViewDual 失败")?;
+        let app_dispatch: IDispatch = folder_view
+            .Application()
+            .context("获取桌面 Shell Application 失败")?;
+        let shell_dispatch: IShellDispatch2 = app_dispatch
+            .cast()
+            .context("获取桌面 IShellDispatch2 失败")?;
+
+        let file = BSTR::from(target);
+        let operation = VARIANT::from("open");
+        let show = VARIANT::from(SW_SHOWNORMAL.0);
+        shell_dispatch
+            .ShellExecute(&file, &empty, &empty, &operation, &show)
+            .context("桌面外壳 IShellDispatch2::ShellExecute 执行失败")?;
+    }
+    Ok(())
+}
+
+/// 在当前进程处于管理员提权态时，向普通权限桌面外壳（`explorer.exe`）委托激活
+/// 指定已注册 MSIX / Store 应用（`shell:AppsFolder\<AUMID>`）。
+///
+/// 不绕过 Windows 权限边界、不经 `cmd.exe` 解析参数；若桌面外壳本身亦为提权态或委托失败，
+/// 如实返回错误以便上层输出准确诊断。
+#[cfg(windows)]
+pub fn activate_packaged_app_via_desktop_shell(app_user_model_id: &str) -> anyhow::Result<()> {
+    let target = build_shell_apps_folder_target(app_user_model_id)?;
+    let _desktop_pid = ensure_non_elevated_desktop_shell()?;
+    match shell_execute_via_desktop_com(&target) {
+        Ok(()) => Ok(()),
+        Err(com_error) => {
+            // 已核验桌面 explorer.exe 处于普通权限；若 COM 自动化偶发不可用，
+            // 退回直接以单参数启动 %SystemRoot%\explorer.exe，由单实例桌面外壳接管激活。
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new(resolve_system_explorer_path())
+                .creation_flags(CREATE_NO_WINDOW)
+                .arg(&target)
+                .spawn()
+                .with_context(|| {
+                    format!("桌面外壳 COM 委托失败（{com_error}），且回退 explorer.exe 失败")
+                })?;
+            Ok(())
         }
     }
 }
@@ -748,9 +943,7 @@ impl VerifiedStopProcess {
             Ok(handle) => handle,
             // ERROR_INVALID_PARAMETER 是不存在的 PID；拒绝把 ACCESS_DENIED 当成退出。
             Err(error) if error.code().0 as u32 == 0x80070057 => return Ok(None),
-            Err(error) => return Err(error).with_context(|| {
-                format!("无法取得进程 {process_id} 的核验权限（需要读取进程内存）")
-            }),
+            Err(error) => return Err(error).context("无法持有多开进程句柄"),
         };
         let handle = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(native.0) };
         let birth_id = process_birth_id_from_handle(native)
@@ -904,104 +1097,6 @@ impl VerifiedStopProcess {
             }
         }
         Ok(())
-    }
-}
-
-/// 只用有限查询权限识别 UAC 权限不一致，在申请内存读取/终止权限之前给出可操作提示。
-/// 不使用提权，也不把同 SID 的不同登录令牌当成同一停止上下文。
-#[cfg(windows)]
-pub(crate) fn check_restart_process_privilege(process_id: u32) -> anyhow::Result<()> {
-    let manager_elevated = current_process_is_elevated();
-    let native = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }
-        .context("无法查询 Codex 进程的权限级别")?;
-    let _guard = HandleGuard(native);
-    let mut token = HANDLE::default();
-    if unsafe { OpenProcessToken(native, 0x0008, &mut token) } == 0 {
-        return Err(restart_token_query_error(
-            std::io::Error::last_os_error(),
-            manager_elevated,
-        ));
-    }
-    let _token_guard = HandleGuard(token);
-    let mut elevated = 0_u32;
-    let mut returned = 0;
-    anyhow::ensure!(
-        unsafe {
-            GetTokenInformation(
-                token,
-                20,
-                (&mut elevated as *mut u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-                &mut returned,
-            )
-        } != 0
-            && returned as usize == std::mem::size_of::<u32>(),
-        "无法读取 Codex 权限级别"
-    );
-    ensure_restart_privilege_matches(manager_elevated, elevated != 0)
-}
-
-#[cfg(any(windows, test))]
-fn restart_token_query_error(error: std::io::Error, manager_elevated: bool) -> anyhow::Error {
-    let access_denied = error.raw_os_error() == Some(5);
-    let error = anyhow::Error::new(error);
-    if access_denied && !manager_elevated {
-        error.context(
-            "Windows 拒绝当前普通权限的 Codex++ 查询 Codex 权限信息，Codex 可能正以管理员权限运行。请先手动关闭 Codex，再从普通权限的 Codex++ 启动；当前会话和后台服务已保留",
-        )
-    } else {
-        error.context("无法查询 Codex 权限令牌，未执行停止")
-    }
-}
-
-#[cfg(any(windows, test))]
-fn ensure_restart_privilege_matches(manager_elevated: bool, codex_elevated: bool) -> anyhow::Result<()> {
-    match (manager_elevated, codex_elevated) {
-        (false, true) => anyhow::bail!(
-            "Codex 正以管理员权限运行，当前 Codex++ 为普通权限，Windows 不允许自动重启。请先手动关闭 Codex，再从当前 Codex++ 启动 Codex；当前会话和后台服务已保留"
-        ),
-        (true, false) => anyhow::bail!(
-            "Codex++ 正以管理员权限运行，而 Codex 为普通权限。请从托盘退出 Codex++，取消「以管理员身份运行」后重新打开，再重启 Codex；当前会话和后台服务已保留"
-        ),
-        _ => Ok(()),
-    }
-}
-
-#[cfg(test)]
-mod restart_privilege_tests {
-    #[test]
-    fn windows_main_stop_privilege_mismatch_explains_manual_recovery() {
-        use super::ensure_restart_privilege_matches;
-        assert!(ensure_restart_privilege_matches(false, false).is_ok());
-        assert!(ensure_restart_privilege_matches(true, true).is_ok());
-        let error = ensure_restart_privilege_matches(false, true).unwrap_err().to_string();
-        assert!(error.contains("手动关闭 Codex"));
-        assert!(error.contains("后台服务已保留"));
-        let error = ensure_restart_privilege_matches(true, false).unwrap_err().to_string();
-        assert!(error.contains("取消「以管理员身份运行」"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_main_stop_current_process_privilege_is_queryable() {
-        super::check_restart_process_privilege(std::process::id()).unwrap();
-    }
-
-    #[test]
-    fn windows_main_stop_denied_token_query_keeps_recovery_and_os_error() {
-        let error = super::restart_token_query_error(
-            std::io::Error::from_raw_os_error(5),
-            false,
-        );
-        let message = format!("{error:#}");
-        assert!(message.contains("请先手动关闭 Codex"));
-        assert!(message.contains("后台服务已保留"));
-        assert!(message.contains("os error 5"));
-        let other = super::restart_token_query_error(
-            std::io::Error::from_raw_os_error(6),
-            false,
-        );
-        assert!(!other.to_string().contains("管理员权限"));
     }
 }
 
@@ -2174,6 +2269,54 @@ fn slice_as_u8(value: &[u16]) -> &[u8] {
 }
 
 #[cfg(windows)]
+pub fn system_prefers_dark() -> Option<bool> {
+    let subkey = wide_null(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value_name = wide_null("AppsUseLightTheme");
+    let mut apps_use_light_theme = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: subkey 与 value_name 均为以 NUL 结尾的 UTF-16 缓冲区，输出指向本地 u32。
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut apps_use_light_theme as *mut u32).cast()),
+            Some(&mut size),
+        )
+    }
+    .ok()
+    .ok()?;
+    Some(apps_use_light_theme == 0)
+}
+
+/// 给顶层主窗口补充 `WS_CLIPCHILDREN`（#3909）：
+/// tao 默认顶层窗口带 `CS_HREDRAW | CS_VREDRAW` 但不带 `WS_CLIPCHILDREN`，最大化或缩放时
+/// 父窗口的 `WM_ERASEBKGND` 会连同子窗口区域一起重绘，与异步缩放的 WebView2 叠加造成闪白。
+/// 补充 `WS_CLIPCHILDREN` 后，父窗口仅擦除未被子窗口覆盖的新露出区域，不破坏边框与系统动画。
+#[cfg(windows)]
+pub fn ensure_window_clip_children(raw_hwnd: isize) -> bool {
+    if raw_hwnd == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+    // SAFETY: raw_hwnd 来自 Tauri 主窗口句柄；仅在原样式基础上补充 WS_CLIPCHILDREN。
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        if style == 0 {
+            return false;
+        }
+        let clip_children = WS_CLIPCHILDREN.0 as i32;
+        if (style & clip_children) != 0 {
+            return true;
+        }
+        SetWindowLongW(hwnd, GWL_STYLE, style | clip_children);
+    }
+    true
+}
+
+#[cfg(windows)]
 fn wide_null(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain(once(0)).collect()
 }
@@ -2203,6 +2346,58 @@ struct RegistryKeyGuard(HKEY);
 impl Drop for RegistryKeyGuard {
     fn drop(&mut self) {
         let _ = unsafe { RegCloseKey(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod shell_activation_tests {
+    use super::{build_shell_apps_folder_target, validate_msix_aumid_for_shell_activation};
+
+    #[test]
+    fn accepts_valid_msix_aumids_and_builds_apps_folder_target() {
+        for aumid in [
+            "OpenAI.Codex_2p2nqsd0c76g0!App",
+            "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0!App",
+            "OpenAI.Codex_2p2nqsd0c76g0!App.Main-1",
+        ] {
+            assert_eq!(validate_msix_aumid_for_shell_activation(aumid).unwrap(), aumid);
+            assert_eq!(
+                build_shell_apps_folder_target(aumid).unwrap(),
+                format!("shell:AppsFolder\\{aumid}")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_or_injected_msix_aumids() {
+        for bad in [
+            "",
+            "   ",
+            " OpenAI.Codex_2p2nqsd0c76g0!App",
+            "OpenAI.Codex_2p2nqsd0c76g0!App ",
+            "OpenAI.Codex_2p2nqsd0c76g0",
+            "!App",
+            "OpenAI.Codex_2p2nqsd0c76g0!",
+            "OpenAI.Codex_2p2nqsd0c76g0!App!Extra",
+            "OpenAI.Codex_2p2nqsd0c76g0!App & calc.exe",
+            "OpenAI.Codex_2p2nqsd0c76g0!App;calc",
+            "OpenAI.Codex_2p2nqsd0c76g0!App|calc",
+            "OpenAI.Codex_2p2nqsd0c76g0!App\"quote",
+            "..\\OpenAI.Codex_2p2nqsd0c76g0!App",
+            "OpenAI.Codex_2p2nqsd0c76g0!..\\App",
+            "OpenAI/Codex_2p2nqsd0c76g0!App",
+            "OpenAI.Codex_2p2nqsd0c76g0!App\n",
+            "OpenAI.Codex_2p2nqsd0c76g0!App%TEMP%",
+        ] {
+            assert!(
+                validate_msix_aumid_for_shell_activation(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+            assert!(
+                build_shell_apps_folder_target(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }
 

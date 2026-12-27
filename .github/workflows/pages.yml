@@ -39,8 +39,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # 只列已公开发布的版本：CHANGELOG 里写好但还没发版的那一节不上官网。
-          PUBLISHED_VERSIONS=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 100 --json tagName -q '.[].tagName')
+          # 保留预发布的更新摘要，下载入口和 Latest 标记跟随正式版。
+          PUBLISHED_VERSIONS=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 100 --json tagName,isPrerelease,isLatest)
           export PUBLISHED_VERSIONS
           node site/scripts/build-data.mjs
 
@@ -51,23 +51,6 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
-
-      # 上传成功后，按 run 查询的制品列表偶尔尚未可见；直接部署会误报找不到 github-pages。
-      - name: Wait for Pages artifact visibility
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          for attempt in $(seq 1 15); do
-            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
-              --jq '[.artifacts[] | select(.name == "github-pages" and .expired == false)] | length')
-            if [ "$count" = "1" ]; then exit 0; fi
-            if [ "$count" -gt 1 ]; then echo "发现重复 Pages 制品，停止部署" >&2; exit 1; fi
-            sleep 4
-          done
-          echo "Pages 制品上传后仍不可见，停止部署" >&2
-          exit 1
 
       - name: Deploy to GitHub Pages
         id: deployment

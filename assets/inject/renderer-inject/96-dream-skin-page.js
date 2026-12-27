@@ -17,8 +17,7 @@
     busy: "",
     status: "",
     tone: "",
-    tab: "community",
-    pages: { local: 1, market: 1, community: 1 },
+    tab: "local",
     previews: {},
     market: null,
     community: null,
@@ -26,6 +25,7 @@
     pendingRestart: false,
     checks: null,
     root: null,
+    statusTimer: null,
     // 「壁纸透出」提交中 / 提交中又改了的下一个值（{ value }）：松手才提交，连按方向键只发最后一个。
     transparencyBusy: false,
     transparencyQueued: null,
@@ -50,9 +50,36 @@
     return postJson("/dream-skin", { action, ...payload });
   }
 
+  function codexPlusSkinClearStatusTimer() {
+    if (codexPlusSkinState.statusTimer != null) {
+      clearTimeout(codexPlusSkinState.statusTimer);
+      codexPlusSkinState.statusTimer = null;
+    }
+  }
+
+  function codexPlusSkinDismissStatus() {
+    codexPlusSkinClearStatusTimer();
+    codexPlusSkinState.status = "";
+    codexPlusSkinState.tone = "";
+    codexPlusSkinState.pendingRestart = false;
+    codexPlusSkinRender();
+  }
+
   function codexPlusSkinSetStatus(message, tone = "") {
-    codexPlusSkinState.status = String(message || "");
+    codexPlusSkinClearStatusTimer();
+    const text = String(message || "");
+    codexPlusSkinState.status = text;
     codexPlusSkinState.tone = tone;
+    // 非重启的成功提示 2.5 秒后自动收起，避免一直留在皮肤页顶部；需重启或警告/错误保留至用户手动关闭。
+    if (text && tone === "ok") {
+      codexPlusSkinState.statusTimer = setTimeout(() => {
+        codexPlusSkinState.statusTimer = null;
+        if (codexPlusSkinState.pendingRestart || codexPlusSkinState.status !== text) return;
+        codexPlusSkinState.status = "";
+        codexPlusSkinState.tone = "";
+        codexPlusSkinRender();
+      }, 2500);
+    }
   }
 
   function codexPlusSkinTone(result) {
@@ -93,7 +120,7 @@
   async function codexPlusSkinLoadPreviews() {
     const state = codexPlusSkinState;
     const previews = state.previews;
-    for (const theme of codexPlusSkinPageItems("local", state.data?.themes || [])) {
+    for (const theme of state.data?.themes || []) {
       if (!(theme.hasPreview || (theme.builtin && state.data?.sampleInstalled)) || theme.key in previews) continue;
       state.previews[theme.key] = "";
       const result = await codexPlusSkinRequest("preview", { key: theme.key });
@@ -125,8 +152,9 @@
 
   async function codexPlusSkinActivate(key) {
     const result = await codexPlusSkinRun(`activate:${key}`, "activate", { key });
-    if (result?.status === "ok") {
-      codexPlusSkinState.pendingRestart = result.savedForNextLaunch === true;
+    if (result?.status === "ok" || result?.status === "pending_restart") {
+      codexPlusSkinState.pendingRestart = result.status === "pending_restart" || result.savedForNextLaunch === true;
+      if (codexPlusSkinState.pendingRestart) codexPlusSkinClearStatusTimer();
       codexPlusSkinRender();
     }
   }
@@ -134,7 +162,8 @@
   async function codexPlusSkinRestore() {
     const result = await codexPlusSkinRun("restore", "restore", {});
     if (result?.status === "pending_restart" || result?.status === "ok") {
-      codexPlusSkinState.pendingRestart = true;
+      codexPlusSkinState.pendingRestart = result.status === "pending_restart" || result.restartRequired === true;
+      if (codexPlusSkinState.pendingRestart) codexPlusSkinClearStatusTimer();
       codexPlusSkinRender();
     }
   }
@@ -440,42 +469,13 @@
     return `<button type="button" class="codex-plus-action-button" data-skin-action="${action}" ${attrs} ${state.busy ? "disabled" : ""}>${escapeHtml(busy ? `${label}中…` : label)}</button>`;
   }
 
-  const codexPlusSkinPageSize = 6;
-
-  function codexPlusSkinPageItems(kind, items) {
-    const count = Math.max(1, Math.ceil(items.length / codexPlusSkinPageSize));
-    const page = Math.max(1, Math.min(count, Math.trunc(Number(codexPlusSkinState.pages[kind])) || 1));
-    codexPlusSkinState.pages[kind] = page;
-    return items.slice((page - 1) * codexPlusSkinPageSize, page * codexPlusSkinPageSize);
-  }
-
-  function codexPlusSkinPagination(kind, total) {
-    const count = Math.max(1, Math.ceil(total / codexPlusSkinPageSize));
-    if (count <= 1) return "";
-    const page = codexPlusSkinState.pages[kind];
-    return `<nav class="codex-plus-skin-toolbar" aria-label="主题分页">
-      ${codexPlusSkinButton("page", "上一页", `data-kind="${kind}" data-page="${page - 1}" ${page <= 1 ? "disabled" : ""}`)}
-      <span>第 ${page} / ${count} 页</span>
-      <label>页码 <input type="number" class="codex-plus-skin-input" min="1" max="${count}" value="${page}" data-skin-page="${kind}" aria-label="页码"></label>
-      ${codexPlusSkinButton("page-jump", "跳转", `data-kind="${kind}"`)}
-      ${codexPlusSkinButton("page", "下一页", `data-kind="${kind}" data-page="${page + 1}" ${page >= count ? "disabled" : ""}`)}
-    </nav>`;
-  }
-
-  function codexPlusSkinSetPage(kind, value) {
-    if (!["local", "market", "community"].includes(kind)) return;
-    codexPlusSkinState.pages[kind] = Number(value);
-    codexPlusSkinRender();
-    if (kind === "local") void codexPlusSkinLoadPreviews();
-  }
-
   function codexPlusSkinLocalCards() {
     const state = codexPlusSkinState;
     const data = state.data || {};
     const enabled = data.enabled === true && data.paused !== true;
     const themes = data.themes || [];
     if (!themes.length) return '<div class="codex-plus-skin-empty">主题库是空的。</div>';
-    return `<div class="codex-plus-skin-grid">${codexPlusSkinPageItems("local", themes).map((theme) => {
+    return `<div class="codex-plus-skin-grid">${themes.map((theme) => {
       const using = theme.active && enabled;
       const badges = [
         using ? '<span class="codex-plus-skin-badge" data-tone="active">使用中</span>' : theme.active ? '<span class="codex-plus-skin-badge">当前主题</span>' : "",
@@ -497,7 +497,7 @@
           </div>
         </div>
       </div>`;
-    }).join("")}</div>${codexPlusSkinPagination("local", themes.length)}`;
+    }).join("")}</div>`;
   }
 
   function codexPlusSkinCatalogCards(kind) {
@@ -507,7 +507,7 @@
     const items = kind === "market" ? catalog.themes || [] : catalog.items || [];
     const warning = catalog.warning ? `<div class="codex-plus-skin-note">${escapeHtml(catalog.warning)}</div>` : "";
     if (!items.length) return `${warning}<div class="codex-plus-skin-empty">${escapeHtml(catalog.status === "ok" ? "这里还没有主题。" : catalog.message || "读取失败")}</div>`;
-    return `${warning}<div class="codex-plus-skin-grid">${codexPlusSkinPageItems(kind, items).map((item) => {
+    return `${warning}<div class="codex-plus-skin-grid">${items.map((item) => {
       const author = kind === "market" ? item.author : item.authorDisplayName;
       const meta = [author ? `作者 ${author}` : "", item.version ? `v${item.version}` : "", kind === "community" && item.downloadCount ? `${item.downloadCount} 次下载` : ""].filter(Boolean).join(" · ");
       const blocked = kind === "community" && item.applyCompatible === false;
@@ -525,7 +525,7 @@
           </div>
         </div>
       </div>`;
-    }).join("")}</div>${codexPlusSkinPagination(kind, items.length)}`;
+    }).join("")}</div>`;
   }
 
   function codexPlusSkinRow(title, description, control) {
@@ -575,6 +575,21 @@
       + sliderRow("offsetY", "垂直偏移", "调整壁纸在窗口内的垂直焦点位置（0% 顶部，50% 居中，100% 底部）。", 0, 100, adjust.offsetY, "%");
   }
 
+  /** 仅允许合法 CSS 颜色（hex / rgb(a) / hsl(a) / var(--*) / ASCII 颜色关键字），防止内联样式注入。 */
+  function safeCssColor(value) {
+    const text = typeof value === "string" ? value.trim() : "";
+    if (!text || text.length > 128 || /[;"'\\{}<>\r\n]/.test(text) || /url\s*\(/i.test(text)) {
+      return "transparent";
+    }
+    if (/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(text)) return text;
+    if (/^var\(\s*--[a-zA-Z0-9_-]{1,64}\s*\)$/.test(text)) return text;
+    if (/^[a-zA-Z]{1,32}$/.test(text)) return text;
+    if (/^(?:rgba?|hsla?)\(\s*(?:\d+(?:\.\d+)?%?(?:deg|rad|grad|turn)?|\.\d+%?)(?:(?:\s*[,/]\s*|\s+)(?:\d+(?:\.\d+)?%?(?:deg|rad|grad|turn)?|\.\d+%?)){2,3}\s*\)$/i.test(text)) {
+      return text;
+    }
+    return "transparent";
+  }
+
   function codexPlusSkinEditor() {
     const editing = codexPlusSkinState.editing;
     if (!editing) return "";
@@ -586,9 +601,9 @@
     const textRows = codexPlusSkinTextFields.map(([field, label]) => codexPlusSkinRow(label, "", input(field, config[field]))).join("");
     const colorRows = windows
       ? codexPlusSkinRow("外观模式", "亮暗模式直接控制 Codex 外观。", codexPlusSkinSegmented("appearance", ["light", "dark"].includes(config.appearance) ? config.appearance : "auto", [["auto", "自动"], ["light", "亮色"], ["dark", "暗色"]], "外观模式"))
-        + codexPlusSkinRow("强调色", "留空时自动从主题图片提取。", `<span class="codex-plus-skin-color"><span class="codex-plus-skin-swatch" style="background:${escapeHtml(config.palette?.accent || "transparent")}"></span>${input("palette.accent", config.palette?.accent || "", 'placeholder="跟随图片配色"')}</span>`)
+        + codexPlusSkinRow("强调色", "留空时自动从主题图片提取。", `<span class="codex-plus-skin-color"><span class="codex-plus-skin-swatch" style="background:${escapeHtml(safeCssColor(config.palette?.accent))}"></span>${input("palette.accent", config.palette?.accent || "", 'placeholder="跟随图片配色"')}</span>`)
       : codexPlusSkinColorFields.map(([key, label]) => codexPlusSkinRow(label, "",
-        `<span class="codex-plus-skin-color"><span class="codex-plus-skin-swatch" style="background:${escapeHtml(colors[key] || "transparent")}"></span>${input(`colors.${key}`, colors[key] || "", 'placeholder="#RRGGBB"')}</span>`)).join("");
+        `<span class="codex-plus-skin-color"><span class="codex-plus-skin-swatch" style="background:${escapeHtml(safeCssColor(colors[key]))}"></span>${input(`colors.${key}`, colors[key] || "", 'placeholder="#RRGGBB"')}</span>`)).join("");
     const mediaName = editing.media ? editing.media.name : "沿用主题现在的图片或视频";
     const companionRows = [
       codexPlusSkinRow("输入框旁照片", editing.companionError ? `<span class="codex-plus-skin-error">${escapeHtml(editing.companionError)}</span>` : "显示在 Codex 输入框的左侧或右侧；180 KB 以内的 PNG、JPEG、WebP 或 GIF。",
@@ -635,7 +650,10 @@
     const banner = state.status || state.pendingRestart
       ? `<div class="codex-plus-skin-banner" data-tone="${escapeHtml(state.pendingRestart && !state.status ? "warn" : state.tone || "info")}" role="${state.tone === "error" ? "alert" : "status"}">
           <span>${escapeHtml(state.status || "皮肤设置已保存，重启 Codex 后完整生效。")}</span>
-          ${state.pendingRestart ? codexPlusSkinButton("restart", "重启 Codex", "", "restart") : ""}
+          <span class="codex-plus-skin-banner-actions">
+            ${state.pendingRestart ? codexPlusSkinButton("restart", "重启 Codex", "", "restart") : ""}
+            <button type="button" class="codex-plus-skin-banner-close" data-skin-action="dismiss-status" aria-label="关闭提示" title="关闭提示">×</button>
+          </span>
         </div>`
       : "";
     if (data.moduleInstalled === false) {
@@ -730,7 +748,7 @@
     }
     editing.dirty = true;
     const swatch = target.closest(".codex-plus-skin-color")?.querySelector(".codex-plus-skin-swatch");
-    if (swatch) swatch.style.background = value || "transparent";
+    if (swatch) swatch.style.background = safeCssColor(value);
   }
 
   async function codexPlusSkinHandleChange(event) {
@@ -778,9 +796,8 @@
     if (!button || button.disabled) return;
     const theme = (state.data?.themes || []).find((item) => item.key === button.dataset.key);
     switch (button.dataset.skinAction) {
-      case "page": return codexPlusSkinSetPage(button.dataset.kind, button.dataset.page);
-      case "page-jump": return codexPlusSkinSetPage(button.dataset.kind, state.root?.querySelector(`[data-skin-page="${button.dataset.kind}"]`)?.value);
       case "reload": return codexPlusSkinLoad();
+      case "dismiss-status": return codexPlusSkinDismissStatus();
       case "toggle": {
         if (state.data?.enabled === true && state.data?.paused !== true) return codexPlusSkinRestore();
         const active = (state.data?.themes || []).find((item) => item.active) || state.data?.themes?.[0];
@@ -832,25 +849,16 @@
     state.editing = null;
     const onClick = (event) => { void codexPlusSkinHandleClick(event); };
     const onChange = (event) => { void codexPlusSkinHandleChange(event); };
-    const onKeydown = (event) => {
-      if (event.key === "Enter" && event.target?.dataset?.skinPage) {
-        event.preventDefault();
-        event.stopPropagation();
-        codexPlusSkinSetPage(event.target.dataset.skinPage, event.target.value);
-      }
-    };
-    window.addEventListener("keydown", onKeydown, true);
     container.addEventListener("click", onClick);
     container.addEventListener("input", codexPlusSkinHandleInput);
     container.addEventListener("change", onChange);
     codexPlusSkinRender();
     void codexPlusSkinLoad();
-    if (state.tab !== "local" && !state[state.tab]) void codexPlusSkinLoadCatalog(state.tab);
     return () => {
-      window.removeEventListener("keydown", onKeydown, true);
       container.removeEventListener("click", onClick);
       container.removeEventListener("input", codexPlusSkinHandleInput);
       container.removeEventListener("change", onChange);
+      codexPlusSkinClearStatusTimer();
       if (state.root === container) state.root = null;
     };
   }

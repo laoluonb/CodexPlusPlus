@@ -9,7 +9,8 @@
 // 发版前先在 CHANGELOG.md 顶部写好「## 2.2.2 - YYYY-MM-DD」这一节（可以不提交，脚本会一起提交）。
 // 版本号早已改好、只差打 tag 的情况（比如草稿一直没发）也能直接用，脚本会跳过改号。
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   VERSION_FILES,
@@ -23,7 +24,8 @@ import {
 
 const args = process.argv.slice(2);
 const dryRun = args.includes("--dry-run");
-const version = (args.find((arg) => !arg.startsWith("--")) || "").replace(/^v/i, "");
+const versions = args.filter((arg) => arg !== "--dry-run");
+const version = (versions[0] ?? "").replace(/^v/i, "");
 const tag = `v${version}`;
 
 function fail(message) {
@@ -47,7 +49,7 @@ function step(message) {
   console.log(`• ${message}`);
 }
 
-if (!VERSION_PATTERN.test(version)) {
+if (versions.length !== 1 || args.length !== (dryRun ? 2 : 1) || !VERSION_PATTERN.test(version)) {
   fail("用法：node scripts/release.mjs <版本号，如 2.2.2> [--dry-run]");
 }
 
@@ -64,8 +66,7 @@ if (dirty.length) fail(`有未提交的改动，先提交或还原：\n  ${dirty
 step("工作区干净（CHANGELOG.md 除外）");
 
 // 2. 与远端同步：本地不能落后 origin/main，否则推送会被拒或发出旧代码。
-// fork 与上游可能使用同名但不同提交的历史 tag，只同步发版所需的 main。
-run("git", ["fetch", "--no-tags", "origin", "main", "--quiet"]);
+run("git", ["fetch", "origin", "main", "--tags", "--quiet"]);
 if (!tryRun("git", ["merge-base", "--is-ancestor", "origin/main", "HEAD"]).ok) {
   fail("本地 main 落后于 origin/main，先 git pull --rebase");
 }
@@ -106,7 +107,7 @@ if (distinct.length > 1) {
 const from = distinct[0];
 if (compareVersions(version, from) < 0) fail(`新版本 ${version} 比当前 ${from} 还旧`);
 
-const changedFiles = [];
+const changes = [];
 if (from === version) {
   step(`版本号已经是 ${version}，跳过改号`);
 } else {
@@ -114,20 +115,51 @@ if (from === version) {
     const before = readText(file);
     const after = bump(before, from, version);
     if (read(after) !== version) fail(`改 ${file} 的版本号失败，检查文件格式`);
-    if (!dryRun) writeFileSync(path.join(root, file), after);
-    changedFiles.push(file);
+    changes.push({ file, before, after });
   }
-  step(`版本号 ${from} → ${version}：${changedFiles.length} 个文件`);
+  step(`版本号 ${from} → ${version}：${changes.length} 个文件`);
 }
 
 const changelogDirty = run("git", ["status", "--porcelain", "--untracked-files=no", "--", "CHANGELOG.md"]) !== "";
-const toCommit = [...changedFiles, ...(changelogDirty ? ["CHANGELOG.md"] : [])];
+const toCommit = [...changes.map(({ file }) => file), ...(changelogDirty ? ["CHANGELOG.md"] : [])];
 
 if (dryRun) {
   console.log(`\n[dry-run] 将提交：${toCommit.length ? toCommit.join("、") : "（无改动，直接给 HEAD 打 tag）"}`);
   console.log(`[dry-run] 将创建并推送 tag ${tag}，CI 随后建草稿 Release、构建附件、自动发布`);
   console.log(`\n—— Release 说明预览 ——\n${notes}`);
   process.exit(0);
+}
+
+// 所有文件都校验过以后才写入。单文件原子替换，一项失败则按相反顺序还原已经写好的文件。
+function replaceVersionFile(file, expected, contents) {
+  const target = path.join(root, file);
+  const temporary = `${target}.release-${randomUUID()}`;
+  try {
+    writeFileSync(temporary, contents, { flag: "wx", mode: statSync(target).mode });
+    if (readText(file) !== expected) throw new Error(`${file} 在校验后已改变，停止改号`);
+    renameSync(temporary, target);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+const applied = [];
+try {
+  for (const change of changes) {
+    replaceVersionFile(change.file, change.before, change.after);
+    applied.push(change);
+  }
+} catch (error) {
+  const failures = [error];
+  for (const { file, before, after } of applied.reverse()) {
+    try {
+      replaceVersionFile(file, after, before);
+    } catch (rollbackError) {
+      failures.push(rollbackError);
+    }
+  }
+  if (failures.length > 1) throw new AggregateError(failures, "改号失败，部分文件未能还原");
+  throw error;
 }
 
 // 7. 提交、打 tag、原子推送（main 和 tag 要么都上去，要么都不上去）。
@@ -141,6 +173,6 @@ step(`已打 tag ${tag} → ${run("git", ["rev-parse", "--short", "HEAD"])}`);
 execFileSync("git", ["push", "--atomic", "origin", "HEAD:refs/heads/main", `refs/tags/${tag}`], { cwd: root, stdio: "inherit" });
 
 const repo = tryRun("gh", ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]);
-const slug = repo.ok ? repo.out : "laoluonb/CodexPlusPlus";
+const slug = repo.ok ? repo.out : "BigPizzaV3/CodexPlusPlus";
 console.log(`\n✓ 已推送 ${tag}。CI 会建草稿 Release → 构建附件 → 附件齐了自动发布（约 10 分钟）：`);
 console.log(`  https://github.com/${slug}/actions/workflows/release-assets.yml`);

@@ -76,9 +76,9 @@ test("模型组仅在依次和轮换模式提交有效移位", () => {
   assert.match(page, /"save_gateway_auto_group", \{ model: group\.name, settings: \{\} \}, t\("恢复默认"\)/);
 });
 
-test("本地服务的顺序：服务与接入 → 路由（不再单独放供应商或设置页）；共享供应商代码里没有「按模型」矩阵", () => {
+test("本地服务的顺序：总览 → 服务与接入 → 路由（不再单独放供应商或设置页）；共享供应商代码里没有「按模型」矩阵", () => {
   const app = readAppSource();
-  assert.match(app, /const gatewayNavigationRoutes: Route\[\] = \["gateway", "gatewayRouting"\];/);
+  assert.match(app, /const gatewayNavigationRoutes: Route\[\] = \["hub", "gateway", "gatewayRouting"\];/);
   const providers = read("GatewayProviders.tsx");
   assert.doesNotMatch(providers, /<ModelMatrix\s|t\("按模型"\)/);
   assert.match(providers, /placeholder=\{t\("查找供应商"\)\}/);
@@ -92,7 +92,7 @@ test("模型组编辑器有「图像输入」下拉（#3150）：跟随默认 / 
   assert.match(page, /listed\.map\(\(member\) => option\(member\.model, t\("组内成员"\)\)\)/);
   assert.match(page, /if \(value === IMAGE_INPUT_PICK\) setPickingImage\(true\);/);
   assert.match(page, /onSave\(\{ id: group\?\.id \?\? "", name: name\.trim\(\), mode, sticky, members, imageInputModel, sharedWith: owner\?\.sharedFrom \? sharedWith : undefined \}\)/);
-  assert.match(page, /"save_gateway_group", \{ group, agent \}, t\("保存组"\)/);
+  assert.match(page, /"save_gateway_group", \{ group, agent, original: previous \}, t\("保存组"\)/);
   assert.match(read("gateway-model.ts"), /imageInputModel\?: string;/);
   const en = read("i18n-en.ts");
   for (const key of ["图像输入", "跟随默认", "选择其他模型…", "请求里带图片时改发给 {0}"]) assert.ok(en.includes(`"${key}":`), key);

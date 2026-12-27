@@ -24,7 +24,7 @@ fn backend_settings_default_to_native_appearance_and_neutral_template() {
     } else {
         assert_eq!(theme.tagline, "把喜欢的画面变成可交互的 Codex 工作台。");
         assert_eq!(theme.colors.as_ref().unwrap().accent, "#E25563");
-        assert!(theme.extra_fields.get("promoSub").is_none());
+        assert_eq!(theme.extra_fields["promoSub"], "passion8.cc");
     }
     assert!(!settings.codex_app_dream_skin_paused);
 }
@@ -647,21 +647,15 @@ fn base_theme_restore_removes_generated_desktop_table() {
 }
 
 #[test]
-fn dream_skin_compatibility_bootstrap_skips_streaming_and_preserves_official_lifecycle() {
-    use codex_plus_core::assets::dream_skin_live_update_script;
+fn dream_skin_api_bootstrap_marks_parts_without_rescanning_on_streaming() {
+    use codex_plus_core::assets::injection_script_with_settings;
 
     let mut settings = BackendSettings::default();
     settings.codex_app_dream_skin_enabled = true;
-    let official = dream_skin_live_update_script(&settings, true);
-    assert!(official.contains("codex-dream-skin-selectors/1"));
-    assert!(!official.contains("window.__CODEX_PLUS_DREAM_SKIN_API_OBSERVER__"));
-
-    // 官方引擎自行维护挂载点；其它引擎才使用 Codex++ 的兼容桥接。
-    settings.codex_app_dream_skin_theme_config.style_preset = "codex-snow".into();
-    let script = dream_skin_live_update_script(&settings, true);
+    let script = injection_script_with_settings(57321, &settings);
     let marker = script
-        .find("window.__CODEX_PLUS_DREAM_SKIN_API_OBSERVER__")
-        .expect("compatibility bootstrap should install its observer");
+        .find("data-ds-part")
+        .expect("dream skin bootstrap should mark skin parts");
     let start = script[..marker]
         .rfind("(() => {")
         .expect("dream skin bootstrap IIFE start");
@@ -672,7 +666,7 @@ fn dream_skin_compatibility_bootstrap_skips_streaming_and_preserves_official_lif
         + "})();".len();
     let bootstrap = &script[start..end];
 
-    assert!(bootstrap.contains("data-ds-part"));
+    assert!(bootstrap.contains("window.__CODEX_PLUS_DREAM_SKIN_API_OBSERVER__"));
     // 回归 issue #2181：流式输出不能触发皮肤挂载点全量重扫。
     // 需要防抖、幂等打标，且纯文本节点增删（流式输出的全部形态）被直接跳过。
     assert!(
@@ -743,4 +737,67 @@ fn dream_skin_user_transparency_updates_and_clears_through_settings_store() {
     loaded.codex_app_dream_skin_user_transparency = None;
     store.save(&loaded).unwrap();
     assert!(saved().get("codexAppDreamSkinUserTransparency").is_none());
+}
+
+#[test]
+fn sync_base_theme_reports_whether_config_file_actually_changed() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex-home");
+    let state = temp.path().join("state");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), "model = \"gpt-5\"\n").unwrap();
+
+    // 1. 还没有备份时恢复基础主题：不改文件，应返回 false。
+    let restored_empty = sync_dream_skin_base_theme_in_home(
+        &home,
+        &state,
+        false,
+        &DreamSkinThemeConfig::default(),
+    )
+    .unwrap();
+    assert!(!restored_empty, "无备份可恢复时 config.toml 未变化，应返回 false");
+
+    // 2. 启用默认原生主题（无 appearance/accent 覆盖）：不改 config.toml，应返回 false。
+    let applied_default = sync_dream_skin_base_theme_in_home(
+        &home,
+        &state,
+        true,
+        &DreamSkinThemeConfig::default(),
+    )
+    .unwrap();
+    assert!(!applied_default, "默认主题未改动 config.toml 时应返回 false");
+    let restored_default = sync_dream_skin_base_theme_in_home(
+        &home,
+        &state,
+        false,
+        &DreamSkinThemeConfig::default(),
+    )
+    .unwrap();
+    assert!(!restored_default, "恢复未改动的默认主题时应返回 false");
+
+    // 3. 启用会修改 config.toml 的主题（如 codex-snow）：首次应用返回 true，重复应用返回 false，恢复返回 true。
+    let snow = DreamSkinThemeConfig {
+        id: "codex-snow-skin".to_string(),
+        style_preset: "codex-snow".to_string(),
+        ..Default::default()
+    };
+    let applied_snow = sync_dream_skin_base_theme_in_home(&home, &state, true, &snow).unwrap();
+    assert!(applied_snow, "首次应用雪境主题改写了 config.toml，应返回 true");
+    let reapplied_snow = sync_dream_skin_base_theme_in_home(&home, &state, true, &snow).unwrap();
+    assert!(!reapplied_snow, "重复应用相同雪境主题未改变 config.toml，应返回 false");
+    let restored_snow = sync_dream_skin_base_theme_in_home(&home, &state, false, &snow).unwrap();
+    assert!(restored_snow, "恢复被改写的 config.toml 应返回 true");
+
+    // 4. 非 Windows 平台上的 sync_default_dream_skin_base_theme 是空操作，返回 false。
+    #[cfg(not(windows))]
+    {
+        assert!(
+            !codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(true, &snow).unwrap(),
+            "非 Windows 上同步基础主题是空操作，应返回 false"
+        );
+        assert!(
+            !codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(false, &snow).unwrap(),
+            "非 Windows 上恢复基础主题是空操作，应返回 false"
+        );
+    }
 }

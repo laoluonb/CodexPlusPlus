@@ -113,7 +113,7 @@
   }
 
   function codexPlusRpcContextSendRequest(client, signal) {
-    return async (method, params, options) => {
+    const request = async (method, params, options) => {
       signal?.throwIfAborted();
       // Keep the desktop cache attached during native unload, so the composer does not resume
       // the thread with its old config while we wait for thread/loaded/list.
@@ -122,6 +122,9 @@
       signal?.throwIfAborted();
       return result;
     };
+    // 失败或中止后恢复原订阅时不受外层 abort 信号阻断，防止连接长期处于未订阅状态。
+    request.restore = (params, options) => client.sendRequest("thread/resume", params, options);
+    return request;
   }
 
   function codexPlusRpcReceiverHost(port, expr) {
@@ -170,6 +173,19 @@
     return value;
   }
 
+  /** 比较编码后的帧数据，兼顾原地改写与未改写时复用原帧。 */
+  function codexPlusRpcSameValue(left, right) {
+    if (Object.is(left, right)) return true;
+    if (Array.isArray(left)) {
+      if (!Array.isArray(right) || left.length !== right.length) return false;
+    } else if (!codexPlusRpcIsPlainObject(left) || !codexPlusRpcIsPlainObject(right)) {
+      return false;
+    }
+    const keys = Object.keys(left);
+    return keys.length === Object.keys(right).length && keys.every((key) =>
+      Object.prototype.hasOwnProperty.call(right, key) && codexPlusRpcSameValue(left[key], right[key]));
+  }
+
   function codexPlusRpcHasListeners(name) {
     try {
       return !codexPlusRpcBreakerOpen() && !!codexPlusExtensionListeners.get(name)?.size;
@@ -208,10 +224,7 @@
       if (!outcome.ok) return next();
       return Promise.resolve(outcome.value).then(
         (value) => (value === undefined ? next() : value),
-        (error) => {
-          codexPlusMarkExtensionFailure(item.scriptKey, `on:${name}: ${String(error?.stack || error?.message || error)}`);
-          return next();
-        },
+        next,
       );
     };
     return step(0);
@@ -221,9 +234,8 @@
   function codexPlusRpcInputToMessages(input, id) {
     const content = (Array.isArray(input) ? input : []).map((item) => {
       if (item?.type !== "text") return { ...item };
-      const part = { type: "text", text: String(item.text ?? "") };
-      Object.defineProperty(part, codexPlusRpcSourceItem, { value: item });
-      return part;
+      // 可枚举的 Symbol 随对象展开复制，编码 RPC 时只读字符串键。
+      return { type: "text", text: String(item.text ?? ""), [codexPlusRpcSourceItem]: item };
     });
     return [{ role: "user", id: String(id || ""), source: { kind: "user" }, content }];
   }
@@ -266,6 +278,7 @@
     });
     const result = {};
     if (codexPlusRpcHasListeners("agent/pre-step")) {
+      const original = codexPlusRpcEncode(input);
       const messages = codexPlusRpcInputToMessages(input, messageId);
       const decision = await codexPlusRunListenerWaterfall(
         "agent/pre-step",
@@ -273,8 +286,9 @@
         () => ({ kind: "enter", messages }),
       );
       if (decision?.kind === "reject") return { reject: String(decision.reason || "已被拓展拦截") };
-      if (decision?.kind === "enter" && Array.isArray(decision.messages) && decision.messages !== messages) {
-        result.input = codexPlusRpcMessagesToInput(decision.messages);
+      if (decision?.kind === "enter" && Array.isArray(decision.messages)) {
+        const next = codexPlusRpcMessagesToInput(decision.messages);
+        if (!codexPlusRpcSameValue(original, codexPlusRpcEncode(next))) result.input = next;
       }
     }
     if (codexPlusRpcHasListeners("agent/request")) {
@@ -324,7 +338,7 @@
     if (outcome.reasoningEffort !== undefined) settings.reasoning_effort = outcome.reasoningEffort;
   }
 
-  /** 跑 `codex/request` 链；返回新的 params，没改返回原对象。 */
+  /** 跑 `codex/request` 链；中间件可替换 params，也可直接编辑原对象。 */
   async function codexPlusRpcRunRequestChain(method, params) {
     if (!codexPlusRpcWantsRequestChain()) return params;
     const result = await codexPlusRunWaterfall("codex/request", { method, params });
@@ -517,8 +531,9 @@
     const plan = async () => {
       const params = codexPlusRpcDecode(args[1]);
       const next = await codexPlusRpcRunRequestChain(method, params);
-      if (next === params) return null;
-      return ["push", [...expr.slice(0, 3), [method, codexPlusRpcEncode(next), ...args.slice(2)], ...expr.slice(4)], ...frame.slice(2)];
+      const encoded = codexPlusRpcEncode(next);
+      if (codexPlusRpcSameValue(encoded, args[1])) return null;
+      return ["push", [...expr.slice(0, 3), [method, encoded, ...args.slice(2)], ...expr.slice(4)], ...frame.slice(2)];
     };
     if (refreshContext) {
       plan.context = async (nextFrame) => {
@@ -659,7 +674,8 @@
     if (method === "sendRequest" && typeof codexGatewayPreparations !== "undefined"
         && internalResume !== undefined && internalResume === codexGatewayPreparations.get(original.threadId)?.resuming) return plan;
     if (threadId && (codexPlusRpcColdContextResuming.has(threadId)
-        || (method === "resumeThread" && window.__codexPlusContextRefreshPending?.has(threadId)))) return plan;
+        || ((method === "resumeThread" || (method === "sendRequest" && expr[3][0] === "thread/resume"))
+          && window.__codexPlusContextRefreshPending?.has(threadId)))) return plan;
     const providerSyncEnabled = typeof codexPlusBackendSettings !== "undefined"
       && !!codexPlusBackendSettings.providerSyncEnabled;
     const managed = typeof codexManagedSessionConnection === "function" && codexManagedSessionConnection();
@@ -700,6 +716,13 @@
             (reqMethod, reqParams, reqOptions) => client.sendRequest(reqMethod, reqParams, reqOptions), client, null, signal,
             false, previousManaged || inspectManaged);
           signal?.throwIfAborted();
+          if (prepared?.staleOfficial && dataOnly) {
+            // 参数已解码成副本，保留模型、推理档位和上下文，只更新已对齐的供应商。
+            params.modelProvider = prepared.targetProvider;
+            delete params.model_provider;
+            if (params.config?.model_provider === "openai") delete params.config.model_provider;
+            nextWireParams = codexPlusRpcEncode(params);
+          }
           if (prepared && dataOnly && method === "resumeConversation") {
             const cached = await client.getConversation(params.conversationId);
             signal?.throwIfAborted();

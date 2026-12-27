@@ -1,5 +1,8 @@
 //! 随 Codex++ 发布的官方拓展包（来源 `bundled`）：Agent 桌宠从内置功能改成了拓展包。
-use codex_plus_core::bundled_extensions::{AGENT_PET_KEY, agent_pet_files, agent_pet_settings_html, materialize};
+use codex_plus_core::bundled_extensions::{
+    AGENT_PET_KEY, RELAY_ACCOUNT_BALANCE_DIR, RELAY_ACCOUNT_BALANCE_KEY, agent_pet_files,
+    agent_pet_settings_html, materialize, relay_account_balance_files,
+};
 use codex_plus_core::settings::{AgentPetSettings, BackendSettings};
 use codex_plus_core::user_scripts::UserScriptManager;
 use serde_json::{Value, json};
@@ -58,6 +61,21 @@ fn agent_pet_package_is_a_valid_extension_that_only_uses_public_interfaces() {
     let engine = String::from_utf8(engine).unwrap();
     assert!(engine.trim_start().starts_with("function codexPlusWhaleEngine(window,document,fetch,"));
     assert!(!engine.contains("new Function("));
+}
+
+#[test]
+fn failed_package_does_not_block_others_or_prevent_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("bundled");
+    let conflict = directory.join("agent-pet/main.js");
+    std::fs::create_dir_all(&conflict).unwrap();
+    assert!(materialize(&directory).is_err());
+    for name in ["typing-effects", "image-overlay", "proxy-request-status"] {
+        assert!(directory.join(name).join("main.js").is_file());
+    }
+    std::fs::remove_dir(&conflict).unwrap();
+    materialize(&directory).unwrap();
+    assert!(conflict.is_file());
 }
 
 #[test]
@@ -166,4 +184,59 @@ async fn settings_pages_only_call_declared_extension_page_routes() {
     std::fs::write(temp.path().join("user/other/main.js"), "").unwrap();
     let error = manager.extension_page_route("user:other", "/agent-pet/catalog", &json!({})).await.unwrap_err().to_string();
     assert!(error.contains("没有在清单 permissions.routes 里声明"), "{error}");
+}
+
+#[test]
+fn relay_account_balance_is_bundled_with_working_backend_resolution() {
+    let temp = tempfile::tempdir().unwrap();
+    materialize(&temp.path().join("bundled")).unwrap();
+    let manager = manager(temp.path());
+    let ext = script(&manager, RELAY_ACCOUNT_BALANCE_KEY);
+    assert_eq!(ext["error"], "", "{ext}");
+    assert_eq!(ext["source"], "bundled");
+    assert_eq!(ext["kind"], "package");
+    assert_eq!(ext["package"]["id"], "relay-account-balance");
+    assert_eq!(ext["package"]["backend"], true);
+    let (id, backend_path, _) = manager.enabled_extension_backend(RELAY_ACCOUNT_BALANCE_KEY).unwrap();
+    assert_eq!(id, "relay-account-balance");
+    assert!(backend_path.ends_with(std::path::Path::new("relay-account-balance").join("backend").join("main.mjs")));
+    assert!(backend_path.is_file());
+    assert!(manager.delete_user_script(RELAY_ACCOUNT_BALANCE_KEY).is_err());
+}
+
+#[test]
+fn relay_account_balance_migrates_legacy_user_copy_and_deduplicates() {
+    // 1. Fresh user: defaults to enabled, migration only runs once.
+    let fresh = tempfile::tempdir().unwrap();
+    materialize(&fresh.path().join("bundled")).unwrap();
+    let fresh_mgr = manager(fresh.path());
+    assert!(fresh_mgr.migrate_bundled_relay_account_balance().unwrap());
+    assert_eq!(script(&fresh_mgr, RELAY_ACCOUNT_BALANCE_KEY)["enabled"], true);
+    fresh_mgr.set_script_enabled(RELAY_ACCOUNT_BALANCE_KEY, false).unwrap();
+    assert!(!fresh_mgr.migrate_bundled_relay_account_balance().unwrap());
+    assert_eq!(script(&fresh_mgr, RELAY_ACCOUNT_BALANCE_KEY)["enabled"], false);
+
+    // 2. Legacy user with user:relay-account-balance disabled -> inherits disabled & removes legacy copy.
+    let legacy = tempfile::tempdir().unwrap();
+    materialize(&legacy.path().join("bundled")).unwrap();
+    let legacy_dir = legacy.path().join("user").join(RELAY_ACCOUNT_BALANCE_DIR);
+    for (rel, content) in relay_account_balance_files() {
+        let p = legacy_dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, content).unwrap();
+    }
+    let legacy_mgr = manager(legacy.path());
+    legacy_mgr.set_script_enabled("user:relay-account-balance", false).unwrap();
+    assert!(legacy_mgr.migrate_bundled_relay_account_balance().unwrap());
+    assert!(!legacy_dir.exists(), "旧版用户目录应被清理以避免重复");
+    let all = legacy_mgr.inventory().unwrap();
+    let matches: Vec<_> = all["scripts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["package"]["id"] == "relay-account-balance")
+        .collect();
+    assert_eq!(matches.len(), 1, "不应出现重复的余额拓展条目: {matches:?}");
+    assert_eq!(matches[0]["key"], RELAY_ACCOUNT_BALANCE_KEY);
+    assert_eq!(matches[0]["enabled"], false);
 }

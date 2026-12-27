@@ -112,6 +112,7 @@ test("合并原生历史与进行中的流式正文，增量订阅结束时释�
   });
   const { value } = await call("view", { threadId, limit: 2 });
   assert.equal(value.truncatedTurns, 1);
+  assert.equal("earlierCursor" in JSON.parse(JSON.stringify(value)), false);
   assert.deepEqual(value.turns.map((t: Args) => t.turnId), ["b", "c"]);
   assert.equal(value.turns[1].items[0].text, "正在生成");
   const { value: tail } = await call("view", { threadId, limit: 2, active: true, wait: true });
@@ -120,6 +121,16 @@ test("合并原生历史与进行中的流式正文，增量订阅结束时释�
   assert.equal(disposed, 1);
   const { value: page } = await call("view", { threadId, limit: 2, before: "b" });
   assert.equal(page.turns[0].id, "a");
+});
+
+test("字节预算裁掉首轮时退回锚点翻页，原生明确读完时保留 null", () => {
+  const clip = new Function("window", source + "\nreturn codexPlusApplyTurnsByteBudget;")({});
+  const turns = [{ id: "a", items: [{ text: "x".repeat(200) }] }, { id: "b", items: [] }];
+  const page = JSON.parse(JSON.stringify(clip(turns, 2, "bound-to-a", 80)));
+  assert.equal("earlierCursor" in page, false);
+  assert.equal(page.truncatedTurns, 3);
+  assert.equal(page.turns[0].id, "b");
+  assert.equal(clip(turns, 0, null, 1000).earlierCursor, null);
 });
 
 test("新一轮还没进分页历史时，窗口第一轮仍和更早历史的游标对得上，整页不超过上限", async () => {
@@ -331,4 +342,44 @@ test("列表查询区分全文搜索与标题搜索", async () => {
   assert.equal(calls[0][1].searchTerm, "远控");
   assert.equal(calls[1][1].searchTerm, "远控");
   assert.equal(calls[2][1].archived, true);
+});
+
+test("三条 view 路径统一裁剪大 diff、大工具输出与内联 base64 图片（#3898）", async () => {
+  const hugeDiff = "d".repeat(90_000);
+  const hugeResult = "r".repeat(90_000);
+  const hugeImg = `data:image/png;base64,${"A".repeat(25_000)}`;
+  const mkTurn = (id: string) => ({
+    id,
+    status: "completed",
+    items: [
+      { type: "fileChange", changes: [{ path: "a.ts", diff: hugeDiff }] },
+      { type: "mcpToolCall", arguments: hugeResult, result: hugeResult },
+      { type: "userMessage", content: [{ type: "image", url: hugeImg }] },
+    ],
+  });
+  const call = bind({
+    getConversation: () => ({ id: threadId, hostId: "local", threadRuntimeStatus: { type: "idle" } }),
+    sendRequest: (method: string, params: Args) => {
+      if (method === "thread/read") return { thread: { id: threadId, turns: [mkTurn("t1"), mkTurn("t2")] } };
+      if (method === "thread/turns/list") return { data: [mkTurn("t0")], nextCursor: null };
+      throw Error(`unexpected ${method} ${JSON.stringify(params)}`);
+    },
+  });
+  // 1. 初始 view 路径
+  const { value: initial } = await call("view", { threadId, limit: 5 });
+  assert.ok(initial.turns[0].items[0].changes[0].diff.length < 70_000);
+  assert.ok(initial.turns[0].items[1].result.length < 70_000);
+  assert.equal(initial.turns[0].items[2].content[0].url, "[inline image omitted]");
+
+  // 2. before 无 cursor 路径
+  const { value: beforeOnly } = await call("view", { threadId, limit: 5, before: "t2" });
+  assert.ok(beforeOnly.turns[0].items[0].changes[0].diff.length < 70_000);
+  assert.equal(beforeOnly.turns[0].items[2].content[0].url, "[inline image omitted]");
+
+  // 3. before && cursor 路径
+  const cursor = JSON.stringify({ threadId, before: "t1", token: "tok" });
+  const { value: paged } = await call("view", { threadId, limit: 5, before: "t1", cursor });
+  assert.ok(paged.turns[0].items[0].changes[0].diff.length < 70_000);
+  assert.ok(paged.turns[0].items[1].arguments.length < 70_000);
+  assert.equal(paged.turns[0].items[2].content[0].url, "[inline image omitted]");
 });

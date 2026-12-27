@@ -4,7 +4,7 @@ use codex_plus_core::install::{
     companion_binary_path_from_exe, default_install_root_strategy,
     macos_companion_bundle_identifier_from_exe, shortcut_names,
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[test]
 fn windows_entrypoint_plan_has_one_gui_executable_and_shortcut() {
@@ -66,7 +66,7 @@ fn macos_bundle_metadata_has_one_native_gui_app_with_url_protocols() {
     );
     assert!(
         app.info_plist
-            .contains("<string>com.laoluonb.codexplusplus</string>")
+            .contains("<string>com.bigpizzav3.codexplusplus</string>")
     );
     assert!(app.info_plist.contains("<string>dreamskin</string>"));
     assert!(app.info_plist.contains("<string>codexplusplus</string>"));
@@ -86,7 +86,7 @@ fn installer_name_helpers_and_legacy_constants_keep_api_compatibility() {
     assert_eq!(SILENT_BINARY, APP_BINARY);
     assert_eq!(SILENT_BUNDLE_ID, APP_BUNDLE_ID);
     assert_eq!(MANAGER_BINARY, "codex-plus-plus-manager");
-    assert_eq!(MANAGER_BUNDLE_ID, "com.laoluonb.codexplusplus.manager");
+    assert_eq!(MANAGER_BUNDLE_ID, "com.bigpizzav3.codexplusplus.manager");
 }
 
 #[test]
@@ -184,7 +184,8 @@ fn windows_installer_is_named_by_arch_and_refuses_the_wrong_arch() {
     // 2.9.0 之前的客户端取 latest.json 里第一个 setup.exe：arm64 附件必须排在最后，
     // 否则 x64 机器会拿到 arm64 安装包，被上面的架构检查中止，自动更新失败。
     let release = std::fs::read_to_string("../../.github/workflows/release-assets.yml").unwrap();
-    let latest = release.split_once("name: Generate latest.json").unwrap().1;
+    assert!(release.contains("run: node scripts/release-assets.mjs"));
+    let latest = std::fs::read_to_string("../../scripts/release-assets.mjs").unwrap();
     assert!(latest.contains("const isArm64 = (name) => /-arm64[-.]/i.test(name);"));
     assert!(latest.contains(".sort((a, b) => Number(isArm64(a)) - Number(isArm64(b)))"));
 }
@@ -241,7 +242,7 @@ fn windows_installer_waits_for_normal_exit_and_cancels_without_writing_apps() {
     assert!(nsi.contains("IntCmp $2 20 wait_prompt 0 wait_prompt"));
     assert!(nsi.contains("MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION"));
     assert!(nsi.contains("IDRETRY wait_retry IDCANCEL wait_cancel"));
-    assert!(nsi.contains("wait_cancel:\n    SetErrorLevel 1\n    Abort"));
+    assert!(nsi.contains("wait_cancel:\n    Abort"));
     for (name, wait) in [
         ("Install", "Call WaitForProcessExit"),
         ("Uninstall", "Call un.WaitForProcessExit"),
@@ -263,16 +264,136 @@ fn windows_installer_waits_for_normal_exit_and_cancels_without_writing_apps() {
 }
 
 #[test]
-fn windows_installer_ignores_only_scoped_background_tools_and_keeps_one_backup() {
+fn windows_installer_ignores_mcp_children_owned_by_other_apps() {
+    // issue #3153：Codex / Claude 拉起的 `codex-plus-plus.exe --codex-plus-*-mcp` 子进程
+    // 在 Codex++ 退出后仍在跑，按进程名等待会一直要求「从托盘退出」，取消就中止更新。
     let nsi = std::fs::read_to_string("../../scripts/installer/windows/CodexPlusPlus.nsi")
-        .unwrap().replace("\r\n", "\n");
-    assert!(nsi.contains(r#"-File "$PLUGINSDIR\check-processes.ps1" -InstallDir "$INSTDIR" ${BACKGROUND_ARG}"#));
-    assert!(nsi.contains(r#"!insertmacro WAIT_FOR_PROCESS_EXIT WaitForProcessExit "-AllowBackground""#));
-    assert!(nsi.contains(r#"!insertmacro WAIT_FOR_PROCESS_EXIT un.WaitForProcessExit """#));
-    assert!(nsi.contains(r#"Rename "$INSTDIR\codex-plus-plus.exe" "$INSTDIR\codex-plus-plus.previous.exe""#));
-    assert!(nsi.contains("IfFileExists \"$INSTDIR\\codex-plus-plus.previous.exe\" main_binary_busy 0"));
-    assert!(!nsi.contains(".exe.*.old"));
-    assert!(!nsi.contains("taskkill"));
+        .unwrap()
+        .replace("\r\n", "\n");
+    let wait = nsi
+        .split_once("!macro WAIT_FOR_PROCESS_EXIT")
+        .unwrap()
+        .1
+        .split_once("!macroend")
+        .unwrap()
+        .0;
+    let probe = wait.find("powershell.exe").expect("先按命令行判断");
+    assert!(wait.contains("Get-CimInstance Win32_Process -Filter 'Name=''$1'''"));
+    assert!(wait.contains("-notmatch '--codex-plus-[a-z0-9-]*-mcp'"));
+    // NSIS 里 $ 是变量前缀，PowerShell 的变量必须写成 $$。
+    assert!(wait.contains("$$_.CommandLine") && !wait.contains(" $_.CommandLine"));
+    // PowerShell 不可用（退出码非 0 / 没有标记）时退回原来的 tasklist 判断，不能直接当成已退出。
+    assert!(wait.contains("StrCmp $0 \"0\" 0 wait_tasklist"));
+    assert!(wait.contains("StrCmp $8 \"\" wait_tasklist 0"));
+    assert!(wait.contains("IntCmp $8 0 wait_done wait_done wait_running"));
+    let fallback = wait.find("wait_tasklist:\n").unwrap();
+    assert!(probe < fallback);
+    assert!(wait[fallback..].contains("tasklist.exe /FI \"IMAGENAME eq $1\" /NH"));
+
+    // MCP 子进程可继续使用改名后的旧映像，提交新版后才尝试删除。
+    let install = nsi
+        .split_once("Section \"Install\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    let (before, committed) = install.split_once("files_committed:\n").unwrap();
+    assert!(
+        before.contains(r#"Rename "$INSTDIR\codex-plus-plus.exe" "$StageDir\previous-app.exe""#)
+    );
+    assert!(committed.contains(r#"Delete "$INSTDIR\codex-plus-plus.exe.*.old""#));
+    assert!(
+        committed.contains(
+            r#"Rename "$StageDir\previous-app.exe" "$INSTDIR\codex-plus-plus.exe.$0.old""#
+        )
+    );
+    assert!(
+        nsi.split_once("Section \"Uninstall\"")
+            .unwrap()
+            .1
+            .contains(r#"Delete "$INSTDIR\codex-plus-plus.exe.*.old""#)
+    );
+}
+
+#[test]
+fn windows_installer_stages_both_files_and_can_restore_all_previous_programs() {
+    let nsi = std::fs::read_to_string("../../scripts/installer/windows/CodexPlusPlus.nsi")
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(nsi.contains("CRCCheck force") && nsi.contains("AllowSkipFiles off"));
+    let install = nsi.split_once("Section \"Install\"").unwrap().1;
+    let (before, committed) = install.split_once("files_committed:\n").unwrap();
+    let (stage, switch) = before.split_once("legacy_binary_backup_loop:").unwrap();
+    assert!(stage.contains(r#"GetTempFileName $0 "$INSTDIR""#));
+    let extract = stage.split_once(r#"SetOutPath "$StageDir""#).unwrap().1;
+    for command in [
+        r#"File "${ROOT}\dist\windows\app\codex-plus-plus.exe""#,
+        r#"WriteUninstaller "$StageDir\uninstall.exe""#,
+    ] {
+        assert!(extract.contains(&format!("{command}\n  IfErrors stage_failed")));
+    }
+    assert!(!stage.contains(r#"Rename "$INSTDIR\"#));
+    assert!(!before.contains(r#"Delete "$INSTDIR\"#));
+    assert!(!before.contains("CreateShortcut") && !before.contains("WriteRegStr"));
+    let (replace, rollback) = switch.split_once("restore_previous:\n").unwrap();
+    assert!(replace.contains(
+        "Rename \"$StageDir\\uninstall.exe\" \"$INSTDIR\\uninstall.exe\"\n  IfErrors restore_previous"
+    ));
+    assert!(replace.contains(
+        "Rename \"$StageDir\\codex-plus-plus.exe\" \"$INSTDIR\\codex-plus-plus.exe\"\n  IfErrors 0 files_committed"
+    ));
+    for (exe, backup) in [
+        ("codex-plus-plus.exe", "previous-app.exe"),
+        ("codex-plus-plus-manager.exe", "previous-manager.exe"),
+        ("uninstall.exe", "previous-uninstaller.exe"),
+    ] {
+        assert!(replace.contains(&format!(r#"Rename "$INSTDIR\{exe}" "$StageDir\{backup}""#)));
+        assert!(rollback.contains(&format!(r#"Rename "$StageDir\{backup}" "$INSTDIR\{exe}""#)));
+        assert!(rollback.contains(&format!(
+            r#"IfFileExists "$StageDir\{backup}" rollback_incomplete"#
+        )));
+        assert!(committed.contains(&format!(r#"Delete "$StageDir\{backup}""#)));
+    }
+    let failed_cleanup = nsi.split_once("Function .onInstFailed").unwrap().1;
+    let failed_cleanup = failed_cleanup.split_once("FunctionEnd").unwrap().0;
+    assert!(!failed_cleanup.contains("previous-") && !failed_cleanup.contains("RMDir /r"));
+    assert!(
+        rollback
+            .split_once("rollback_incomplete:")
+            .unwrap()
+            .1
+            .contains("Abort")
+    );
+}
+
+#[test]
+fn windows_uninstaller_preserves_retry_entrypoints_while_an_executable_is_locked() {
+    let nsi = std::fs::read_to_string("../../scripts/installer/windows/CodexPlusPlus.nsi")
+        .unwrap()
+        .replace("\r\n", "\n");
+    let uninstall = nsi.split_once("Section \"Uninstall\"").unwrap().1;
+    let (attempt, removed) = uninstall.split_once("uninstall_removed:\n").unwrap();
+    assert!(!attempt.contains("DeleteReg") && !attempt.contains(".lnk"));
+    let retry = attempt.split_once("uninstall_retry:\n").unwrap().1;
+    let mut remaining = retry;
+    for exe in [
+        "codex-plus-plus.exe.*.old",
+        "codex-plus-plus-manager.exe",
+        "codex-plus-plus.exe",
+        "uninstall.exe",
+    ] {
+        let deletion = format!(
+            "Delete \"$INSTDIR\\{exe}\"\n  IfFileExists \"$INSTDIR\\{exe}\" uninstall_busy"
+        );
+        remaining = remaining.split_once(&deletion).unwrap().1;
+    }
+    assert!(remaining.contains("/SD IDCANCEL IDRETRY uninstall_retry IDCANCEL uninstall_cancel"));
+    assert!(remaining.contains("uninstall_cancel:\n    SetErrorLevel 2\n    Abort"));
+    assert!(removed.contains(r#"Delete "$SMPROGRAMS\Codex++\卸载 Codex++.lnk""#));
+    assert!(removed.contains(
+        r#"DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus""#
+    ));
 }
 
 #[test]
@@ -314,14 +435,21 @@ fn windows_installer_guards_protected_dirs_and_locked_main_binary() {
     assert!(nsi.contains("MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2"));
     assert!(nsi.contains("IDYES protected_dir_confirmed"));
 
-    // 已占用的后台工具只保留一个映像备份，第二份仍占用时给出明确提示。
-    let install = nsi.split_once("Section \"Install\"").unwrap().1.split_once("SectionEnd").unwrap().0;
-    assert!(install.find(r#"Delete "$INSTDIR\codex-plus-plus.exe""#).unwrap()
-        < install.find(r#"File "${ROOT}\dist\windows\app\codex-plus-plus.exe""#).unwrap());
-    assert!(install.contains("IfErrors main_binary_busy main_binary_ready"));
-    assert!(install.contains("请关闭 Codex 后重新安装。"));
-    assert!(install.contains("main_binary_busy:\n    MessageBox MB_OK|MB_ICONSTOP"));
-
+    // 覆盖升级时主 exe 可能因残留文件锁无法改名。轮询备份并给出可重试的明确提示。
+    let install = nsi
+        .split_once("Section \"Install\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    assert!(install.contains("IntCmp $BackupTries 20 main_binary_backup_failed"));
+    assert!(install.contains("IDRETRY main_binary_backup_retry IDCANCEL restore_previous"));
+    // 重试必须重新计数，否则计数越过 20 后不再弹窗、无提示地一直轮询。
+    let retry = install.split_once("main_binary_backup_retry:\n").unwrap().1;
+    let retry = retry.split_once("main_binary_ready:").unwrap().0;
+    assert!(retry.contains("StrCpy $BackupTries 0"));
+    assert!(retry.contains("Goto main_binary_backup_loop"));
 }
 
 #[test]
@@ -341,13 +469,16 @@ fn macos_dmg_includes_one_visible_app_and_hidden_legacy_updater() {
     assert_eq!(
         app_commands,
         [
-            r#"create_app "Codex++" "CodexPlusPlus" "$BINARY_DIR/codex-plus-plus" "com.laoluonb.codexplusplus" "false""#,
-            r#"create_app "Codex++ 管理工具" "CodexPlusPlusManager" "$BINARY_DIR/codex-plus-legacy-shim" "com.laoluonb.codexplusplus.manager" "true""#,
+            r#"create_app "Codex++" "CodexPlusPlus" "$BINARY_DIR/codex-plus-plus" "com.bigpizzav3.codexplusplus" "false""#,
+            r#"create_app "Codex++ 管理工具" "CodexPlusPlusManager" "$BINARY_DIR/codex-plus-legacy-shim" "com.bigpizzav3.codexplusplus.manager" "true""#,
         ]
     );
     assert!(script.contains("printf '%s\\n' \"Codex++ 管理工具.app\" > \"$STAGE/.hidden\""));
     assert!(script.contains("chflags hidden \"$STAGE/Codex++ 管理工具.app\""));
-    assert!(script.contains("set visible of item \"Codex++ 管理工具.app\" to false"));
+    assert!(script.contains("-format UDZO"));
+    assert!(!script.contains("dmg-background"));
+    assert!(!script.contains(".background"));
+    assert!(!script.contains("osascript"));
 }
 
 #[test]
@@ -423,6 +554,7 @@ fn default_install_root_uses_platform_strategy() {
 #[cfg(target_os = "macos")]
 mod macos_install {
     use super::*;
+    use std::path::PathBuf;
 
     fn write_native_app(root: &Path) -> Vec<PathBuf> {
         let contents = root.join("Codex++.app/Contents");
@@ -434,7 +566,7 @@ mod macos_install {
         std::fs::create_dir_all(contents.join("_CodeSignature")).unwrap();
         std::fs::create_dir_all(contents.join("Resources")).unwrap();
         let plist = contents.join("Info.plist");
-        std::fs::write(&plist, "<plist><dict><key>CodexPlusUnifiedApp</key><true/><key>CFBundleName</key><string>Codex++</string><key>CFBundleIdentifier</key><string>com.laoluonb.codexplusplus</string><key>CFBundleExecutable</key><string>CodexPlusPlus</string><key>CFBundleIconFile</key><string>native.icns</string><key>LSUIElement</key><false/></dict></plist>").unwrap();
+        std::fs::write(&plist, "<plist><dict><key>CodexPlusUnifiedApp</key><true/><key>CFBundleName</key><string>Codex++</string><key>CFBundleIdentifier</key><string>com.bigpizzav3.codexplusplus</string><key>CFBundleExecutable</key><string>CodexPlusPlus</string><key>CFBundleIconFile</key><string>native.icns</string><key>LSUIElement</key><false/></dict></plist>").unwrap();
         let signature = contents.join("_CodeSignature/CodeResources");
         std::fs::write(&signature, b"sealed resource sentinel").unwrap();
         let icon = contents.join("Resources/native.icns");

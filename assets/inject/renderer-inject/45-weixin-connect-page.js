@@ -145,7 +145,7 @@
       if (generation !== state.qrGeneration || !document.querySelector("[data-codex-weixin-panel]")) return;
       let next;
       try {
-        next = await codexPlusWeixinRequest("qrStatus");
+        next = await codexPlusWeixinRequest("qrStatus", { qrGeneration: result.qrGeneration });
       } catch (error) {
         if (generation !== state.qrGeneration) return;
         state.qr = null;
@@ -564,8 +564,15 @@
         codexPlusWeixinCancelQr();
         return;
       case "openQr":
-        // Electron 里 <a target=_blank> 不会交给系统浏览器，统一走 window.open（同远程控制页）。
-        if (state.qr?.qrContent) window.open(state.qr.qrContent, "_blank", "noopener,noreferrer");
+        // Electron 里 <a target=_blank> 不会交给系统浏览器，统一走 window.open（同远程控制页），且只放行 http(s) 协议。
+        if (state.qr?.qrContent) {
+          try {
+            const parsed = new URL(state.qr.qrContent);
+            if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+              window.open(parsed.href, "_blank", "noopener,noreferrer");
+            }
+          } catch {}
+        }
         return;
       case "copyQr":
         if (!state.qr?.qrContent) return;

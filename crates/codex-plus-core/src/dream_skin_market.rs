@@ -13,11 +13,11 @@ use crate::settings::DreamSkinThemeConfig;
 pub mod sample;
 
 pub const DEFAULT_MARKET_INDEX_URL: &str =
-    "https://raw.githubusercontent.com/Fei-Away/Codex-Dream-Skin/main/index.json";
+    "https://raw.githubusercontent.com/BigPizzaV3/CodexPlusPlus-Themes/main/index.json";
 pub const DEFAULT_MARKET_RAW_BASE_URL: &str =
-    "https://raw.githubusercontent.com/Fei-Away/Codex-Dream-Skin/main/";
+    "https://raw.githubusercontent.com/BigPizzaV3/CodexPlusPlus-Themes/main/";
 pub const DEFAULT_MARKET_REPOSITORY_URL: &str =
-    "https://github.com/Fei-Away/Codex-Dream-Skin";
+    "https://github.com/BigPizzaV3/CodexPlusPlus-Themes";
 
 const MARKET_CACHE_FILE: &str = "dream-skin/market/index.json";
 const MARKET_INSTALLS_FILE: &str = "dream-skin/market/installed.json";
@@ -93,14 +93,8 @@ pub async fn load_market(state_dir: &Path) -> anyhow::Result<DreamSkinMarketLoad
             })
         }
         Err(network_error) => {
-            let cached = match read_cached_manifest(state_dir) {
-                Ok(cached) => cached,
-                Err(_) => DreamSkinMarketManifest {
-                    schema_version: 1,
-                    updated_at: String::new(),
-                    themes: Vec::new(),
-                },
-            };
+            let cached = read_cached_manifest(state_dir)
+                .with_context(|| format!("主题市场加载失败，且没有可用缓存：{network_error}"))?;
             Ok(DreamSkinMarketLoad {
                 manifest: enrich_market_manifest(state_dir, cached),
                 cached: true,
@@ -248,7 +242,7 @@ fn validate_market_theme(theme: &DreamSkinMarketTheme) -> anyhow::Result<()> {
 // 主题市场同样固定访问 GitHub raw，需尊重系统代理（与脚本市场同源，#1329）
 fn market_http_client() -> anyhow::Result<reqwest::Client> {
     crate::http_client::proxied_client_for_url_with_timeouts(
-        &format!("Codex-Dream-Skin/{}", env!("CARGO_PKG_VERSION")),
+        &format!("CodexPlusPlus-Themes/{}", env!("CARGO_PKG_VERSION")),
         DEFAULT_MARKET_RAW_BASE_URL,
         Duration::from_secs(8),
         Duration::from_secs(30),

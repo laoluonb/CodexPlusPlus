@@ -1,7 +1,11 @@
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_AD_LIST_URLS: [&str; 0] = [];
+pub const DEFAULT_AD_LIST_URLS: [&str; 3] = [
+    "https://ads.codexpp.cc/ads.json",
+    "https://raw.githubusercontent.com/BigPizzaV3/Ad-List/main/ads.json",
+    "https://cdn.jsdelivr.net/gh/BigPizzaV3/Ad-List@main/ads.json",
+];
 
 pub fn normalize_ad_payload(payload: Value) -> Value {
     let version = payload.get("version").and_then(Value::as_u64).unwrap_or(1);
@@ -73,7 +77,7 @@ fn is_usable_ad(ad: &Value) -> bool {
 }
 
 pub async fn fetch_ad_list() -> anyhow::Result<Value> {
-    Ok(json!({ "version": 1, "ads": [] }))
+    fetch_ad_list_from_urls(&DEFAULT_AD_LIST_URLS).await
 }
 
 /// 广告清单是可有可无的推荐内容：连接 3 秒、整体 8 秒没回就换下一个地址，

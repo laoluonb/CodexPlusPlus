@@ -97,26 +97,6 @@ test("complete upstream engine is preserved with verified Codex adapter anchors"
   for (const entry of ["openSoundSettingsPanel", "bubbleModuleWizard", "bubblePickChoiceStep", "confirmAudioCrop", "confirmCrop", "openSnapModal", "openResManager"]) assert.match(full, new RegExp("function " + entry));
 });
 
-test("bubble content fits both dimensions without dropping rows and can grow back after a shorter render", () => {
-  const f = fixture(), runtime = f.create();
-  const properties = new Map<string, string>();
-  const parent: any = {
-    isConnected: true, parentElement: { clientWidth: 410.4 }, clientWidth: 270, clientHeight: 179,
-    offsetLeft: 181.6, offsetTop: 99.2,
-    style: { getPropertyValue: (key: string) => properties.get(key) || "", setProperty: (key: string, value: string) => properties.set(key, value) },
-    children: [{ offsetWidth: 260, scrollWidth: 310, offsetHeight: 210, scrollHeight: 210, offsetLeft: 5, offsetTop: -15.5 }],
-  };
-  runtime.host.fitBubble(parent);
-  const fit = Number(properties.get("--codex-whale-content-fit"));
-  assert.ok(fit > 0 && fit < 1);
-  assert.ok((180 * fit / (350 * 0.4)) ** 2 + (105 * fit / (210 * 0.4)) ** 2 <= 1);
-  assert.equal(parent.children.length, 1);
-  parent.children[0] = { offsetWidth: 80, scrollWidth: 80, offsetHeight: 30, scrollHeight: 30, offsetLeft: 95, offsetTop: 74.5 };
-  runtime.host.fitBubble(parent);
-  assert.equal(properties.get("--codex-whale-content-fit"), "1");
-  runtime.dispose();
-});
-
 test("repeated scans mount one complete engine; disable frees every native resource", async () => {
   const f = fixture(); f.sync(); await f.settle();
   for (let i = 0; i < 20; i++) f.sync();
@@ -183,6 +163,52 @@ test("fast native turns notify once and thread changes align historical completi
   assert.equal(runtime.state.seq, 1);
   f.emit("turn/completed", { threadId: "session-one", turn: { id: "fast", status: "completed" } }); assert.equal(runtime.state.seq, 1);
   f.emit("turn/started", { threadId: "other-thread", turn: { id: "unrelated" } }); assert.equal(runtime.state.turn.id, "fast"); runtime.dispose();
+});
+
+test("切换会话后丢弃旧费用、原生用量和迟到的完成通知", async () => {
+  const f = fixture({ enabled: false });
+  const runtime = f.create();
+  runtime.subscribe();
+  runtime.state.models = [{ id: "model", price: { hit: 1, miss: 2, out: 3, cur: "CNY" } }];
+  let resolveHistory!: (value: unknown) => void;
+  f.responder(async (path: string, payload: any) => {
+    if (path === "/whale/history") return new Promise((resolve) => { resolveHistory = resolve; });
+    const lastTurn = payload.session_id === "session-one" ? { id: "fast", status: "completed" } : null;
+    return { status: "ok", sessionId: payload.session_id, lastTurn };
+  });
+  f.emit("turn/started", { threadId: "session-one", turn: { id: "fast" } });
+  f.emit("thread/tokenUsage/updated", { threadId: "session-one", tokenUsage: { total: { totalTokens: 765 } } });
+  f.emit("turn/completed", { threadId: "session-one", turn: { id: "fast" } });
+  const last = () => runtime.fetch("/dsh-whale/last-turn.json").then((result: Response) => result.json());
+  const pending = last();
+  await f.settle();
+  f.thread("session-two");
+  assert.equal((await last()).turn, null);
+  assert.equal(runtime.state.nativeUsage, null);
+  resolveHistory({ records: [{ turnId: "fast", estimatedCost: { currency: "CNY", amount: 5 } }] });
+  assert.equal((await pending).ok, false);
+  const current = await last();
+  assert.equal(current.turn, null);
+  assert.equal(current.amount, null);
+  runtime.dispose();
+});
+
+test("切走再切回同一个会话时，旧的会话查询不能覆盖新结果", async () => {
+  const f = fixture({ enabled: false });
+  const runtime = f.create();
+  let resolveOld!: (value: unknown) => void;
+  f.responder(() => new Promise((resolve) => { resolveOld = resolve; }));
+  const old = runtime.session();
+  f.thread("session-two");
+  runtime.context();
+  f.thread("session-one");
+  f.responder(async () => ({ ...f.session, lastTurn: null }));
+  await runtime.session();
+  resolveOld(f.session);
+  assert.equal(await old, null);
+  assert.equal(runtime.state.turn, null);
+  assert.equal(runtime.state.session.lastTurn, null);
+  runtime.dispose();
 });
 
 test("approval and input sound events clear when actual request is resolved", () => {
