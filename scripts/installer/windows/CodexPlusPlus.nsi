@@ -1,6 +1,5 @@
 Unicode true
 !include "MUI2.nsh"
-!include "FileFunc.nsh"
 !include "StrFunc.nsh"
 !include "LogicLib.nsh"
 !include "x64.nsh"
@@ -22,13 +21,9 @@ InstallDir "$LOCALAPPDATA\Programs\Codex++"
 InstallDirRegKey HKCU "Software\Codex++" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-CRCCheck force
-AllowSkipFiles off
 Var ExistingInstall
 Var HadDesktopEntry
 Var LegacyDeleteTries
-Var BackupTries
-Var StageDir
 
 !define MUI_ICON "${ROOT}\apps\codex-plus-manager\src-tauri\icons\icon.ico"
 !define MUI_UNICON "${ROOT}\apps\codex-plus-manager\src-tauri\icons\icon.ico"
@@ -146,17 +141,8 @@ Function ProtectedDirWarn
   protected_dir_confirmed:
 FunctionEnd
 
-; 解包中止也只清理本次暂存的新文件。回滚未完成时，保留 previous-* 和所在目录。
-Function .onInstFailed
-  StrCmp $StageDir "" staged_cleanup_done
-  SetOutPath "$INSTDIR"
-  Delete "$StageDir\codex-plus-plus.exe"
-  Delete "$StageDir\uninstall.exe"
-  RMDir "$StageDir"
-  staged_cleanup_done:
-FunctionEnd
-
 Section "Install"
+  SetOutPath "$INSTDIR"
   ; 与 Rust 安装入口共用卸载登记，必须在本轮写登记之前判断是否覆盖升级。
   ReadRegStr $ExistingInstall HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "InstallLocation"
   StrCmp $ExistingInstall "" 0 existing_install_checked
@@ -225,22 +211,20 @@ Section "Install"
   CreateShortcut "$SMPROGRAMS\Codex++\Codex++.lnk" "$INSTDIR\codex-plus-plus.exe" "" "$INSTDIR\codex-plus-plus.exe"
   CreateShortcut "$SMPROGRAMS\Codex++\卸载 Codex++.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\codex-plus-plus.exe"
 
-  ClearErrors
+  WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKCU "Software\Codex++" "InstallDir" "$INSTDIR"
   ; 卸载项键名统一到运行时的正式键 CodexPlusPlus（issue #2339）。
   ; 运行时 install/windows.rs 把 Uninstall\CodexPlusPlus 当正式键、Uninstall\Codex++
   ; 当 legacy；这里若继续写 Codex++，经安装器装过又被管理工具碰过的机器会留下两条
   ; 卸载项，而运行时装过、之后走 NSIS 卸载的机器永远删不掉 CodexPlusPlus 那条。
+  ; 写之前先清掉 legacy 键：存量用户靠这一步收尸，别删。
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Codex++"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "DisplayName" "Codex++"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "Publisher" "laoluonb"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "DisplayIcon" "$INSTDIR\codex-plus-plus.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "UninstallString" '"$INSTDIR\uninstall.exe"'
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
-  ; 确认新卸载命令登记成功后才清理旧键。
-  IfErrors +2
-    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Codex++"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "UninstallString" "$INSTDIR\uninstall.exe"
 
   ; 注册 codexplusplus:// 与 dreamskin:// URL 协议（issue #2354）。
   ; 键名与值同 codex-plus-core 的 install::windows::register_url_protocol 保持一致，
@@ -272,22 +256,6 @@ Section "Uninstall"
   IfFileExists "$INSTDIR\codex-plus-plus.exe" 0 +2
     ExecWait '"$INSTDIR\codex-plus-plus.exe" --codex-plus-uninstall-cleanup'
 
-  ; 外部 MCP 可能一直占用主程序或旧映像。所有程序文件删完之前保留卸载入口。
-  uninstall_retry:
-  Delete "$INSTDIR\codex-plus-plus.exe.*.old"
-  IfFileExists "$INSTDIR\codex-plus-plus.exe.*.old" uninstall_busy
-  Delete "$INSTDIR\codex-plus-plus-manager.exe"
-  IfFileExists "$INSTDIR\codex-plus-plus-manager.exe" uninstall_busy
-  Delete "$INSTDIR\codex-plus-plus.exe"
-  IfFileExists "$INSTDIR\codex-plus-plus.exe" uninstall_busy
-  Delete "$INSTDIR\uninstall.exe"
-  IfFileExists "$INSTDIR\uninstall.exe" uninstall_busy uninstall_removed
-  uninstall_busy:
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "程序文件仍被占用或无法删除。请关闭 Codex、Claude 等使用 MCP 的客户端和 Codex++，检查目录权限后点“重试”。点“取消”将保留卸载入口，稍后可再次卸载。" /SD IDCANCEL IDRETRY uninstall_retry IDCANCEL uninstall_cancel
-  uninstall_cancel:
-    SetErrorLevel 2
-    Abort
-  uninstall_removed:
   Delete "$DESKTOP\Codex++.lnk"
   Delete "$DESKTOP\Codex++ 管理工具.lnk"
   Delete "$DESKTOP\Codex++ 绠＄悊宸ュ叿.lnk"
@@ -295,6 +263,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\Codex++\卸载 Codex++.lnk"
   Delete "$SMPROGRAMS\Codex++\Codex++ 管理工具.lnk"
   Delete "$SMPROGRAMS\Codex++\Codex++ 绠＄悊宸ュ叿.lnk"
+  Delete "$SMPROGRAMS\Codex++\卸载 Codex++.lnk"
   RMDir "$SMPROGRAMS\Codex++"
 
   Delete "$INSTDIR\codex-plus-plus.exe"
@@ -320,8 +289,4 @@ Section "Uninstall"
   ; 仅删除本产品自有键，不影响用户其他协议注册。
   DeleteRegKey HKCU "Software\Classes\codexplusplus"
   DeleteRegKey HKCU "Software\Classes\dreamskin"
-
-  ; 清理开机自启动项（注册表 Run 与启动文件夹快捷方式）。
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CodexPlusPlusWatcher"
-  Delete "$SMSTARTUP\CodexPlusPlusWatcher.lnk"
 SectionEnd
