@@ -185,7 +185,8 @@ const STEPWISE_SCRIPT: &str = concat!(
     "\n})();\n",
 );
 pub const DIAGNOSTIC_BUILD_ID: &str = "diag-20260518-1";
-const DREAM_SKIN_RENDERER_REVISION: &str = "29-dream-skin-1.5.21-local-video";
+const DREAM_SKIN_RENDERER_REVISION: &str = "30-dream-skin-1.5.26-local-video";
+const DREAM_SKIN_APPEARANCE_PRESETS_JSON: &str = include_str!("../../../assets/inject/upstream/dream-skin/appearance-presets.json");
 
 pub fn renderer_script() -> &'static str {
     RENDERER_SCRIPT
@@ -350,6 +351,10 @@ fn dream_skin_target_runtime_script(settings: &BackendSettings, include_art: boo
         .replace(
             "__DREAM_SKIN_THEME_JSON__",
             "window.__CODEX_PLUS_DREAM_SKIN_THEME__",
+        )
+        .replace(
+            "__DREAM_SKIN_APPEARANCE_PRESETS_JSON__",
+            DREAM_SKIN_APPEARANCE_PRESETS_JSON.trim(),
         )
         .replace(
             "__DREAM_SKIN_VERSION_JSON__",

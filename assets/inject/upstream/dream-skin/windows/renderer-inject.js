@@ -1,6 +1,6 @@
 // Canonical cross-platform renderer. Run tools/sync-runtime-assets.mjs after editing.
 ((cssText, artDataUrl, themeConfig) => {
-  const SELECTOR_CONTRACT = {"schema":"codex-dream-skin-selectors/1","selectors":[{"key":"shell-main","selector":"main:is(.main-surface, [data-app-shell-main-surface], [class*=\"_MainContentSurface_\"])","tier":"L1","scope":"all","required":true},{"key":"left-panel","selector":"aside.app-shell-left-panel","tier":"L1","scope":"all","required":true},{"key":"header-tint","selector":"header:is(.app-header-tint, [data-app-shell-header-edge-scroll], [class*=\"_Header_\"])","tier":"L1","scope":"all","required":true},{"key":"main-content-top-fade","selector":":is(.app-shell-main-content-top-fade, [data-app-shell-main-content-top-fade]:not(:has(*)), [class*=\"_MainContentTopFade_\"])","tier":"L2","scope":"all","required":false},{"key":"home-icon","selector":"[data-testid=\"home-icon\"]","tier":"L1","scope":"home","required":true},{"key":"home-route","selector":"[role=\"main\"]:has([data-testid=\"home-icon\"])","tier":"L1","scope":"home","required":true},{"key":"home-route-css","selector":"[role=\"main\"]","tier":"L1","scope":"home","required":true},{"key":"home-banners","selector":".home-banners","tier":"L2","scope":"home","required":false},{"key":"composer-chrome","selector":":is(.composer-surface-chrome, [class*=\"_ComposerLayoutRoot_\"], [data-composer-surface-variant][data-composer-radius-variant])","tier":"L2","scope":"home+thread","required":false},{"key":"composer-toolbar","selector":":is(.composer-surface-chrome [class*=\"_footer_\"], [class*=\"_ComposerLayoutRoot_\"] [class*=\"_ComposerLayoutFooter_\"], [data-composer-surface-variant][data-composer-radius-variant] :is([data-composer-footer-responsive], [class*=\"_ComposerLayoutFooter_\"], [class*=\"_footer_\"]))","tier":"L2","scope":"home+thread","required":false},{"key":"home-utility","selector":":is([class*=\"_homeUtilityBar_\"], [class*=\"_ComposerHomeUtilityBar_\"])","tier":"L2","scope":"home","required":false},{"key":"game-source","selector":"[data-feature=\"game-source\"]","tier":"L2","scope":"home","required":false},{"key":"home-suggestions","selector":".group\\/home-suggestions","tier":"L2","scope":"home","required":false},{"key":"project-selector","selector":".group\\/project-selector","tier":"L2","scope":"home config","required":false},{"key":"markdown","selector":"[class*=\"_markdown\"]","tier":"L2","scope":"thread","required":false},{"key":"thread-surface","selector":".thread-scroll-container","tier":"L2","scope":"thread","required":false},{"key":"message","selector":":is([data-message-author-role], [data-local-conversation-user-anchor], [data-local-conversation-final-assistant])","tier":"L2","scope":"thread","required":false},{"key":"settings-panel","selector":"[data-settings-panel-slug=\"general-settings\"]","tier":"L2","scope":"settings","required":false},{"key":"appearance-radio","selector":"input[name=\"appearance-theme\"]","tier":"L2","scope":"settings","required":false},{"key":"overlay-menu","selector":"[role=\"menu\"]","tier":"L2","scope":"overlay","required":false},{"key":"overlay-dialog","selector":"[role=\"dialog\"]","tier":"L2","scope":"overlay","required":false},{"key":"overlay-popper","selector":"[data-radix-popper-content-wrapper]","tier":"L2","scope":"overlay","required":false}],"stableTestids":["app-shell-header-context-menu-surface","home-icon","theme-preview"]};
+  const SELECTOR_CONTRACT = {"schema":"codex-dream-skin-selectors/1","selectors":[{"key":"native-window-backdrop","selector":".macos-window-backdrop","tier":"L2","scope":"all","required":false},{"key":"native-surface-backing","selector":"[data-app-shell-surface-backing]","tier":"L2","scope":"all","required":false},{"key":"shell-main","selector":"main:is(.main-surface, [data-app-shell-main-surface], [class*=\"_MainContentSurface_\"])","tier":"L1","scope":"all","required":true},{"key":"left-panel","selector":"aside.app-shell-left-panel","tier":"L1","scope":"all","required":true},{"key":"header-tint","selector":"header:is(.app-header-tint, [data-app-shell-header-edge-scroll], [data-app-shell-titlebar], [class*=\"_Header_\"])","tier":"L1","scope":"all","required":true},{"key":"main-content-top-fade","selector":":is(.app-shell-main-content-top-fade, [data-app-shell-main-content-top-fade]:not(:has(*)), [class*=\"_MainContentTopFade_\"])","tier":"L2","scope":"all","required":false},{"key":"home-icon","selector":"[data-testid=\"home-icon\"]","tier":"L1","scope":"home","required":true},{"key":"home-route","selector":"[role=\"main\"]:has([data-testid=\"home-icon\"])","tier":"L1","scope":"home","required":true},{"key":"home-route-css","selector":"[role=\"main\"]","tier":"L1","scope":"home","required":true},{"key":"work-home-route","selector":"[data-rail-home-surface=\"home\"] main[data-app-shell-main-surface] [role=\"main\"]","tier":"L2","scope":"home","required":false},{"key":"home-banners","selector":".home-banners","tier":"L2","scope":"home","required":false},{"key":"composer-chrome","selector":":is(.composer-surface-chrome, [class*=\"_ComposerLayoutRoot_\"], [data-composer-surface-variant][data-composer-radius-variant])","tier":"L2","scope":"home+thread","required":false},{"key":"composer-toolbar","selector":":is(.composer-surface-chrome [class*=\"_footer_\"], [class*=\"_ComposerLayoutRoot_\"] [class*=\"_ComposerLayoutFooter_\"], [data-composer-surface-variant][data-composer-radius-variant] :is([data-composer-footer-responsive], [class*=\"_ComposerLayoutFooter_\"], [class*=\"_footer_\"]))","tier":"L2","scope":"home+thread","required":false},{"key":"home-utility","selector":":is([class*=\"_homeUtilityBar_\"], [class*=\"_ComposerHomeUtilityBar_\"])","tier":"L2","scope":"home","required":false},{"key":"game-source","selector":"[data-feature=\"game-source\"]","tier":"L2","scope":"home","required":false},{"key":"home-suggestions","selector":".group\\/home-suggestions","tier":"L2","scope":"home","required":false},{"key":"project-selector","selector":".group\\/project-selector","tier":"L2","scope":"home config","required":false},{"key":"markdown","selector":":is([class*=\"_markdown\"], [data-markdown-text-style=\"assistant-message\"])","tier":"L2","scope":"thread","required":false},{"key":"thread-surface","selector":".thread-scroll-container","tier":"L2","scope":"thread","required":false},{"key":"message","selector":":is([data-message-author-role], [data-local-conversation-user-anchor], [data-local-conversation-final-assistant])","tier":"L2","scope":"thread","required":false},{"key":"settings-panel","selector":"[data-settings-panel-slug=\"general-settings\"]","tier":"L2","scope":"settings","required":false},{"key":"appearance-radio","selector":"input[name=\"appearance-theme\"]","tier":"L2","scope":"settings","required":false},{"key":"overlay-menu","selector":"[role=\"menu\"]","tier":"L2","scope":"overlay","required":false},{"key":"overlay-dialog","selector":"[role=\"dialog\"]","tier":"L2","scope":"overlay","required":false},{"key":"overlay-popper","selector":"[data-radix-popper-content-wrapper]","tier":"L2","scope":"overlay","required":false}],"stableTestids":["app-shell-header-context-menu-surface","home-icon","theme-preview"]};
   const STATE_KEY = "__CODEX_DREAM_SKIN_STATE__";
   const DISABLED_KEY = "__CODEX_DREAM_SKIN_DISABLED__";
   const STYLE_REGISTRY_KEY = "__CODEX_DREAM_SKIN_STYLE_SHEETS__";
@@ -20,7 +20,7 @@
     "data-dream-skin", SHELL_ATTR, "data-dream-upload-alpha",
     "data-dream-art-wide", "data-dream-art-safe", "data-dream-task-mode",
     "data-dream-art-safe-area", "data-dream-art-task-mode", "data-dream-art-aspect",
-    "data-dream-art-ready",
+    "data-dream-art-ready", "data-dream-appearance",
   ];
   const initialRoute = new URLSearchParams(String(location.search || ""))
     .get("initialRoute") || "";
@@ -44,9 +44,10 @@
   // authored RGB/alpha (including percentages); local preferences replace alpha
   // rather than multiplying it. Opaque legacy literals use the same 30% default
   // as public background tokens. Explicit `transparent` remains an empty layer.
-  const communityStart = cssText.indexOf("@layer dreamskin-community {");
-  if (communityStart >= 0) {
-    const communityCss = cssText.slice(communityStart).replace(
+  const communityOffset = THEME.communityCssOffset;
+  if (Number.isSafeInteger(communityOffset) && communityOffset >= 0 && communityOffset < cssText.length) {
+    const communityCss = cssText.slice(communityOffset).replace(/^@layer dreamskin-community \{\r?\n[\s\S]*?^\}/gm, (block) =>
+      block.replace(
       /(^[ \t]*background-color:\s*)([^;]+?)(\s*!important;)/gm,
       (declaration, prefix, color, suffix) => {
         const value = color.trim();
@@ -55,30 +56,18 @@
           || /^rgba\(/i.test(value) || /^var\(/i.test(value);
         return `${prefix}rgb(from ${value} r g b / var(--ds-user-surface-alpha, ${hasAlpha ? "alpha" : "0.70"}))${suffix}`;
       },
+      ),
     );
-    cssText = cssText.slice(0, communityStart) + communityCss;
+    cssText = cssText.slice(0, communityOffset) + communityCss;
   }
   // Cache structural :has() predicates as element markers. Chromium otherwise
   // re-evaluates these stylesheet conditions during every native hover update.
-  const CSS_PREDICATES = [{"selector":":has([role=\"main\"])","attribute":"data-dream-has-0","branches":[{"selector":"[role=\"main\"]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-0]), :is(* [role=\"main\"]):not(*))"},{"selector":":has(main:is(.main-surface, [data-app-shell-main-surface], [class*=\"_MainContentSurface_\"]))","attribute":"data-dream-has-1","branches":[{"selector":"main:is(.main-surface, [data-app-shell-main-surface], [class*=\"_MainContentSurface_\"])","relation":"descendant"}],"replacement":":is(:where([data-dream-has-1]), :is(* main:is(.main-surface, [data-app-shell-main-surface], [class*=\"_MainContentSurface_\"])):not(*))"},{"selector":":has(main:is(.main-surface, [data-app-shell-main-surface], [class*=\"_MainContentSurface_\"]):not([data-app-shell-active-page=\"false\"], [data-app-shell-active-page=\"false\"] *) [role=\"main\"])","attribute":"data-dream-has-2","branches":[{"selector":"main:is(.main-surface, [data-app-shell-main-surface], [class*=\"_MainContentSurface_\"]):not([data-app-shell-active-page=\"false\"], [data-app-shell-active-page=\"false\"] *) [role=\"main\"]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-2]), :is(* main:is(.main-surface, [data-app-shell-main-surface], [class*=\"_MainContentSurface_\"]):not([data-app-shell-active-page=\"false\"], [data-app-shell-active-page=\"false\"] *) [role=\"main\"]):not(*))"},{"selector":":has([data-testid=\"home-icon\"])","attribute":"data-dream-has-3","branches":[{"selector":"[data-testid=\"home-icon\"]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-3]), :is(* [data-testid=\"home-icon\"]):not(*))"},{"selector":":has(> .home-banners)","attribute":"data-dream-has-4","branches":[{"selector":".home-banners","relation":"child"}],"replacement":":is(:where([data-dream-has-4]), :is(* > .home-banners):not(*))"},{"selector":":has([data-ds-part=\"main\"])","attribute":"data-dream-has-5","branches":[{"selector":"[data-ds-part=\"main\"]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-5]), :is(* [data-ds-part=\"main\"]):not(*))"},{"selector":":has([data-ds-part=\"main\"], [data-ds-part=\"home\"])","attribute":"data-dream-has-6","branches":[{"selector":"[data-ds-part=\"main\"]","relation":"descendant"},{"selector":"[data-ds-part=\"home\"]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-6]), :is(* [data-ds-part=\"main\"], * [data-ds-part=\"home\"]):not(*))"},{"selector":":has(:is([class*=\"_homeUtilityBar_\"], [class*=\"_ComposerHomeUtilityBar_\"]))","attribute":"data-dream-has-7","branches":[{"selector":":is([class*=\"_homeUtilityBar_\"], [class*=\"_ComposerHomeUtilityBar_\"])","relation":"descendant"}],"replacement":":is(:where([data-dream-has-7]), :is(* :is([class*=\"_homeUtilityBar_\"], [class*=\"_ComposerHomeUtilityBar_\"])):not(*))"},{"selector":":has(input[type=\"text\"])","attribute":"data-dream-has-8","branches":[{"selector":"input[type=\"text\"]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-8]), :is(* input[type=\"text\"]):not(*))"},{"selector":":has(> input[type=\"text\"])","attribute":"data-dream-has-9","branches":[{"selector":"input[type=\"text\"]","relation":"child"}],"replacement":":is(:where([data-dream-has-9]), :is(* > input[type=\"text\"]):not(*))"},{"selector":":has([data-codex-composer-root])","attribute":"data-dream-has-10","branches":[{"selector":"[data-codex-composer-root]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-10]), :is(* [data-codex-composer-root]):not(*))"},{"selector":":has(*)","attribute":"data-dream-has-11","branches":[{"selector":"*","relation":"descendant"}],"replacement":":is(:where([data-dream-has-11]), :is(* *):not(*))"},{"selector":":has(> .horizontal-scroll-fade-mask .group\\/project-selector)","attribute":"data-dream-has-12","branches":[{"selector":".horizontal-scroll-fade-mask .group\\/project-selector","relation":"child"}],"replacement":":is(:where([data-dream-has-12]), :is(* > .horizontal-scroll-fade-mask .group\\/project-selector):not(*))"},{"selector":":has(> [data-mention-list-scroll-area])","attribute":"data-dream-has-13","branches":[{"selector":"[data-mention-list-scroll-area]","relation":"child"}],"replacement":":is(:where([data-dream-has-13]), :is(* > [data-mention-list-scroll-area]):not(*))"},{"selector":":has(~ [role=\"dialog\"] [data-testid=\"image-preview-dismiss-area\"] table)","attribute":"data-dream-has-14","branches":[{"selector":"[role=\"dialog\"] [data-testid=\"image-preview-dismiss-area\"] table","relation":"sibling"}],"replacement":":is(:where([data-dream-has-14]), :is(* ~ [role=\"dialog\"] [data-testid=\"image-preview-dismiss-area\"] table):not(*))"},{"selector":":has([data-testid=\"image-preview-dismiss-area\"] table)","attribute":"data-dream-has-15","branches":[{"selector":"[data-testid=\"image-preview-dismiss-area\"] table","relation":"descendant"}],"replacement":":is(:where([data-dream-has-15]), :is(* [data-testid=\"image-preview-dismiss-area\"] table):not(*))"},{"selector":":has(table)","attribute":"data-dream-has-16","branches":[{"selector":"table","relation":"descendant"}],"replacement":":is(:where([data-dream-has-16]), :is(* table):not(*))"}]
-    .concat([
-      // 补齐首页输入框和社区全图模式遗漏的条件；保留原 :has() 的权重。
-      {
-        selector: ':has([data-composer-home-utility-bar-position="above"])',
-        attribute: "data-dream-has-home-utility-above",
-        owner: '[data-codex-composer-root][data-composer-placement="home"]',
-        branches: [{ selector: '[data-composer-home-utility-bar-position="above"]', relation: "descendant" }],
-        replacement: ':is(:where([data-dream-has-home-utility-above]), [data-composer-home-utility-bar-position="above"]:not(*))',
-      },
-      {
-        selector: ':has(:is(.composer-surface-chrome, [class*="_ComposerLayoutRoot_"]))',
-        attribute: "data-dream-has-timeline-composer",
-        owner: '[data-app-action-timeline-scroll] > [class~="pointer-events-none"][class~="absolute"]',
-        branches: [{ selector: ':is(.composer-surface-chrome, [class*="_ComposerLayoutRoot_"])', relation: "descendant" }],
-        replacement: ':is(:where([data-dream-has-timeline-composer]), :is(.composer-surface-chrome, [class*="_ComposerLayoutRoot_"]):not(*))',
-      },
-    ])
-    .filter((item) => cssText.includes(item.selector));
+  const liveAppearancePredicates = new Set([
+    ':has(> .w-90.rounded-xl > .h-toolbar)', ':has([role="tooltip"][id])',
+    ':has([data-ds-part="composer"]:focus-within)', ':has([data-ds-part="home"])',
+  ]);
+  const CSS_PREDICATES = [{"selector":":has([role=\"main\"])","attribute":"data-dream-has-0","branches":[{"selector":"[role=\"main\"]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-0]), :is(* [role=\"main\"]):not(*))"},{"selector":":has(main:is(.main-surface, [data-app-shell-main-surface], [class*=\"_MainContentSurface_\"]))","attribute":"data-dream-has-1","branches":[{"selector":"main:is(.main-surface, [data-app-shell-main-surface], [class*=\"_MainContentSurface_\"])","relation":"descendant"}],"replacement":":is(:where([data-dream-has-1]), :is(* main:is(.main-surface, [data-app-shell-main-surface], [class*=\"_MainContentSurface_\"])):not(*))"},{"selector":":has(main:is(.main-surface, [data-app-shell-main-surface], [class*=\"_MainContentSurface_\"]):not([data-app-shell-active-page=\"false\"], [data-app-shell-active-page=\"false\"] *) [role=\"main\"])","attribute":"data-dream-has-2","branches":[{"selector":"main:is(.main-surface, [data-app-shell-main-surface], [class*=\"_MainContentSurface_\"]):not([data-app-shell-active-page=\"false\"], [data-app-shell-active-page=\"false\"] *) [role=\"main\"]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-2]), :is(* main:is(.main-surface, [data-app-shell-main-surface], [class*=\"_MainContentSurface_\"]):not([data-app-shell-active-page=\"false\"], [data-app-shell-active-page=\"false\"] *) [role=\"main\"]):not(*))"},{"selector":":has([data-testid=\"home-icon\"])","attribute":"data-dream-has-3","branches":[{"selector":"[data-testid=\"home-icon\"]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-3]), :is(* [data-testid=\"home-icon\"]):not(*))"},{"selector":":has(> .home-banners)","attribute":"data-dream-has-4","branches":[{"selector":".home-banners","relation":"child"}],"replacement":":is(:where([data-dream-has-4]), :is(* > .home-banners):not(*))"},{"selector":":has([data-ds-part=\"main\"])","attribute":"data-dream-has-5","branches":[{"selector":"[data-ds-part=\"main\"]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-5]), :is(* [data-ds-part=\"main\"]):not(*))"},{"selector":":has([data-ds-part=\"main\"], [data-ds-part=\"home\"])","attribute":"data-dream-has-6","branches":[{"selector":"[data-ds-part=\"main\"]","relation":"descendant"},{"selector":"[data-ds-part=\"home\"]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-6]), :is(* [data-ds-part=\"main\"], * [data-ds-part=\"home\"]):not(*))"},{"selector":":has(:is([class*=\"_homeUtilityBar_\"], [class*=\"_ComposerHomeUtilityBar_\"]))","attribute":"data-dream-has-7","branches":[{"selector":":is([class*=\"_homeUtilityBar_\"], [class*=\"_ComposerHomeUtilityBar_\"])","relation":"descendant"}],"replacement":":is(:where([data-dream-has-7]), :is(* :is([class*=\"_homeUtilityBar_\"], [class*=\"_ComposerHomeUtilityBar_\"])):not(*))"},{"selector":":has(input[type=\"text\"])","attribute":"data-dream-has-8","branches":[{"selector":"input[type=\"text\"]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-8]), :is(* input[type=\"text\"]):not(*))"},{"selector":":has(> input[type=\"text\"])","attribute":"data-dream-has-9","branches":[{"selector":"input[type=\"text\"]","relation":"child"}],"replacement":":is(:where([data-dream-has-9]), :is(* > input[type=\"text\"]):not(*))"},{"selector":":has([data-codex-composer-root])","attribute":"data-dream-has-10","branches":[{"selector":"[data-codex-composer-root]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-10]), :is(* [data-codex-composer-root]):not(*))"},{"selector":":has(*)","attribute":"data-dream-has-11","branches":[{"selector":"*","relation":"descendant"}],"replacement":":is(:where([data-dream-has-11]), :is(* *):not(*))"},{"selector":":has(> .horizontal-scroll-fade-mask .group\\/project-selector)","attribute":"data-dream-has-12","branches":[{"selector":".horizontal-scroll-fade-mask .group\\/project-selector","relation":"child"}],"replacement":":is(:where([data-dream-has-12]), :is(* > .horizontal-scroll-fade-mask .group\\/project-selector):not(*))"},{"selector":":has(> [data-mention-list-scroll-area])","attribute":"data-dream-has-13","branches":[{"selector":"[data-mention-list-scroll-area]","relation":"child"}],"replacement":":is(:where([data-dream-has-13]), :is(* > [data-mention-list-scroll-area]):not(*))"},{"selector":":has(> [data-anchor-positioning])","attribute":"data-dream-has-14","branches":[{"selector":"[data-anchor-positioning]","relation":"child"}],"replacement":":is(:where([data-dream-has-14]), :is(* > [data-anchor-positioning]):not(*))"},{"selector":":has(~ [role=\"dialog\"] [data-testid=\"image-preview-dismiss-area\"] table)","attribute":"data-dream-has-15","branches":[{"selector":"[role=\"dialog\"] [data-testid=\"image-preview-dismiss-area\"] table","relation":"sibling"}],"replacement":":is(:where([data-dream-has-15]), :is(* ~ [role=\"dialog\"] [data-testid=\"image-preview-dismiss-area\"] table):not(*))"},{"selector":":has([data-testid=\"image-preview-dismiss-area\"] table)","attribute":"data-dream-has-16","branches":[{"selector":"[data-testid=\"image-preview-dismiss-area\"] table","relation":"descendant"}],"replacement":":is(:where([data-dream-has-16]), :is(* [data-testid=\"image-preview-dismiss-area\"] table):not(*))"},{"selector":":has(table)","attribute":"data-dream-has-17","branches":[{"selector":"table","relation":"descendant"}],"replacement":":is(:where([data-dream-has-17]), :is(* table):not(*))"},{"selector":":has(> .w-90.rounded-xl > .h-toolbar)","attribute":"data-dream-has-18","branches":[{"selector":".w-90.rounded-xl > .h-toolbar","relation":"child"}],"replacement":":is(:where([data-dream-has-18]), :is(* > .w-90.rounded-xl > .h-toolbar):not(*))"},{"selector":":has([role=\"tooltip\"][id])","attribute":"data-dream-has-19","branches":[{"selector":"[role=\"tooltip\"][id]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-19]), :is(* [role=\"tooltip\"][id]):not(*))"},{"selector":":has([data-ds-part=\"composer\"]:focus-within)","attribute":"data-dream-has-20","branches":[{"selector":"[data-ds-part=\"composer\"]:focus-within","relation":"descendant"}],"replacement":":is(:where([data-dream-has-20]), :is(* [data-ds-part=\"composer\"]:focus-within):not(*))"},{"selector":":has([data-ds-part=\"home\"])","attribute":"data-dream-has-21","branches":[{"selector":"[data-ds-part=\"home\"]","relation":"descendant"}],"replacement":":is(:where([data-dream-has-21]), :is(* [data-ds-part=\"home\"]):not(*))"}]
+    .filter((item) => cssText.includes(item.selector) && !liveAppearancePredicates.has(item.selector));
   for (const { selector, replacement } of CSS_PREDICATES) {
     cssText = cssText.replaceAll(selector, replacement);
   }
@@ -87,8 +76,13 @@
     ? THEME.artMetadata : null;
   const ANALYSIS_CACHE_KEY = "__CODEX_DREAM_SKIN_ANALYSIS_CACHE__";
   const THEME_VARIABLES = [
+    "--ds-sidebar-alpha", "--ds-message-alpha", "--ds-message-focused-alpha",
+    "--ds-composer-alpha", "--ds-composer-focused-alpha", "--ds-base-text", "--ds-base-muted",
+    "--ds-wallpaper-overlay", "--ds-caret-color", "--ds-composer-override-color",
+    "--ds-menu-override-color", "--ds-composer-override-blur", "--ds-menu-override-blur",
+    "--ds-menu-override-alpha",
     "--ds-upload-panel-alpha", "--ds-upload-bg-alpha", "--ds-upload-panel-alt-alpha",
-    "--ds-user-surface-alpha",
+    "--ds-user-surface-alpha", "--ds-art-bg-alpha", "--ds-art-panel-alpha",
     "--ds-bg", "--ds-panel", "--ds-panel-2", "--ds-green", "--ds-lime", "--ds-on-accent",
     "--ds-cyan", "--ds-purple", "--ds-text", "--ds-muted", "--ds-line",
     "--ds-bg-rgb", "--ds-panel-rgb", "--ds-panel-2-rgb", "--ds-accent-rgb",
@@ -112,6 +106,15 @@
     "--ds-theme-image-dim", "--ds-theme-image-task-intensity",
     "--ds-theme-density-scale", "--ds-theme-motion-level",
   ];
+  const appearancePresets = __DREAM_SKIN_APPEARANCE_PRESETS_JSON__;
+  const legacyPreset = THEME.userAppearancePresetEditable !== true
+    && typeof THEME.userAppearancePreset === "string"
+    && Object.hasOwn(appearancePresets, THEME.userAppearancePreset)
+    ? appearancePresets[THEME.userAppearancePreset] : null;
+  const appearanceOverrides = legacyPreset?.appearanceOverrides ?? THEME.userAppearanceOverrides ?? {};
+  const overrideColor = (value) => typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value) ? value : null;
+  const overrideNumber = (value, maximum = 100) => typeof value === "number"
+    && Number.isFinite(value) && value >= 0 && value <= maximum ? value : null;
   const selectorByKey = new Map(SELECTOR_CONTRACT.selectors.map((entry) => [entry.key, entry]));
   const stableTestidSelector = (testid) => SELECTOR_CONTRACT.stableTestids?.includes(testid)
     ? `[data-testid="${testid}"]` : null;
@@ -346,6 +349,8 @@
   };
 
   const resolvedShell = () => {
+    if (appearanceOverrides.shell === "light" || appearanceOverrides.shell === "dark") return appearanceOverrides.shell;
+    if (appearanceOverrides.shell === "auto") return detectShellAppearance();
     if (THEME.appearance === "light" || THEME.appearance === "dark") return THEME.appearance;
     // Image luminance may tune accents and scrims, but auto appearance follows
     // Codex/ChatGPT (or the OS fallback) so a bright wallpaper cannot flip a
@@ -375,16 +380,74 @@
     };
     // Preferences are supplied by the local injector, never by the theme ZIP.
     // Transparency is the visible wallpaper percentage (30 => alpha .70).
-    const userAlpha = typeof THEME.userTransparency === "number"
-      && Number.isFinite(THEME.userTransparency)
-      && THEME.userTransparency >= 0 && THEME.userTransparency <= 100
-      ? (100 - THEME.userTransparency) / 100 : null;
+    const transparencyEnabled = Boolean(legacyPreset) || THEME.transparencyEnabled !== false;
+    const followTheme = !legacyPreset && THEME.followTheme === true;
+    const configuredGeneral = legacyPreset?.transparency ?? THEME.userTransparency;
+    const general = overrideNumber(configuredGeneral);
+    const userAlpha = !transparencyEnabled ? 1 : followTheme || general === null ? null : (100 - general) / 100;
     const panelAlpha = userAlpha ?? explicitAlpha("panel") ?? 0.70;
     const backgroundAlpha = userAlpha ?? explicitAlpha("background") ?? panelAlpha;
     const panelAltAlpha = userAlpha ?? explicitAlpha("panelAlt") ?? panelAlpha;
+    const surfaces = legacyPreset?.surfaceTransparency ?? THEME.userSurfaceTransparency ?? {};
+    const surfaceAlphas = {};
+    const enabled = [];
+    for (const key of ["sidebar", "message", "composer", "messageFocused", "composerFocused"]) {
+      const ordinary = key.replace("Focused", "");
+      const configured = followTheme ? null : overrideNumber(surfaces[key]) ?? overrideNumber(surfaces[ordinary]);
+      const alpha = !transparencyEnabled ? 1 : configured === null ? null : (100 - configured) / 100;
+      surfaceAlphas[key] = alpha;
+      if (key === "message" && alpha === 0) enabled.push("message-clear");
+      if (key === "messageFocused" && alpha === 0) enabled.push("message-focused-clear");
+      const variable = `--ds-${key.replace("Focused", "-focused")}-alpha`;
+      if (alpha !== null) {
+        setStyleProperty(root, variable, String(alpha));
+        enabled.push(key);
+      } else root.style.removeProperty(variable);
+    }
+    for (const surface of ["composer", "menu"]) {
+      const color = overrideColor(appearanceOverrides[`${surface}Color`]);
+      const blur = overrideNumber(appearanceOverrides[`${surface}Blur`], 60);
+      if (color) {
+        enabled.push(`${surface}-color`);
+        setStyleProperty(root, `--ds-${surface}-override-color`, rgbString(color));
+      }
+      if (blur !== null) {
+        enabled.push(`${surface}-blur`);
+        if (surface === "composer" && blur > 0) enabled.push("composer-frost");
+        setStyleProperty(root, `--ds-${surface}-override-blur`, blur === 0 ? "none" : `blur(${blur}px)`);
+      }
+    }
+    const menuTransparency = overrideNumber(appearanceOverrides.menuTransparency);
+    if (menuTransparency !== null || !transparencyEnabled) {
+      enabled.push("menu-alpha");
+      setStyleProperty(root, "--ds-menu-override-alpha", String(!transparencyEnabled ? 1 : (100 - menuTransparency) / 100));
+    }
+    const overlay = overrideColor(appearanceOverrides.overlayColor);
+    const overlayOpacity = overrideNumber(appearanceOverrides.overlayOpacity);
+    if (overlay || overlayOpacity !== null) {
+      enabled.push("wallpaper");
+      setStyleProperty(root, "--ds-wallpaper-overlay", `rgb(${rgbString(overlay ?? "#000000")} / ${(overlayOpacity ?? 35) / 100})`);
+    }
+    const caret = overrideColor(appearanceOverrides.caretColor);
+    if (caret) {
+      enabled.push("caret");
+      setStyleProperty(root, "--ds-caret-color", caret);
+    }
+    if (overrideColor(appearanceOverrides.textColor)) enabled.push("text");
+    if (overrideColor(appearanceOverrides.mutedColor)) enabled.push("muted");
+    const borderOpacity = overrideNumber(appearanceOverrides.borderOpacity);
+    if (borderOpacity !== null) enabled.push("border");
+    if (enabled.length) setAttribute(root, "data-dream-appearance", enabled.join(" "));
+    else root.removeAttribute("data-dream-appearance");
     if (userAlpha !== null) setStyleProperty(root, "--ds-user-surface-alpha", String(userAlpha));
     else root.style.removeProperty("--ds-user-surface-alpha");
+    // Preserve authored spatial scrims when no opacity was explicitly requested.
+    // Public surfaces still use the default 30% transparency above.
+    const artPanelAlpha = userAlpha ?? explicitAlpha("panel");
+    const artBackgroundAlpha = userAlpha ?? explicitAlpha("background") ?? artPanelAlpha;
     const uploadAlphas = {
+      "--ds-art-panel-alpha": artPanelAlpha,
+      "--ds-art-bg-alpha": artBackgroundAlpha,
       "--ds-upload-panel-alpha": panelAlpha,
       "--ds-upload-bg-alpha": backgroundAlpha,
       "--ds-upload-panel-alt-alpha": panelAltAlpha,
@@ -405,8 +468,10 @@
       const allowExplicit = explicit.has(name) && !(legacyLight && structural.has(name));
       return allowExplicit && typeof colors[name] === "string" ? colors[name] : adaptive[name];
     };
-    const accent = pick("accent");
-    const accentAlt = explicit.has("accentAlt") ? pick("accentAlt") : (explicit.has("accent") ? accent : adaptive.accentAlt);
+    const accentOverride = overrideColor(appearanceOverrides.accentColor);
+    const accent = accentOverride ?? pick("accent");
+    const accentAlt = accentOverride ?? (explicit.has("accentAlt") ? pick("accentAlt") : (explicit.has("accent") ? accent : adaptive.accentAlt));
+    const themeLine = explicit.has("line") && typeof colors.line === "string" ? colors.line : adaptive.line;
     const variables = {
       "--ds-bg": pick("background"),
       "--ds-panel": pick("panel"),
@@ -415,19 +480,21 @@
       "--ds-lime": accentAlt,
       "--ds-cyan": pick("secondary"),
       "--ds-purple": pick("highlight"),
-      "--ds-text": pick("text"),
-      "--ds-muted": pick("muted"),
-      "--ds-line": explicit.has("line") && typeof colors.line === "string" ? colors.line : adaptive.line,
+      "--ds-text": overrideColor(appearanceOverrides.textColor) ?? pick("text"),
+      "--ds-muted": overrideColor(appearanceOverrides.mutedColor) ?? pick("muted"),
+      "--ds-line": borderOpacity === null ? themeLine : `rgb(${rgbString(themeLine)} / ${borderOpacity / 100})`,
     };
 
     for (const [name, value] of Object.entries(variables)) {
       if (typeof value === "string" && value) setStyleProperty(root, name, value);
     }
-    if (explicit.has("accent")) {
+    if (overrideColor(appearanceOverrides.textColor)) setStyleProperty(root, "--ds-base-text", pick("text"));
+    if (overrideColor(appearanceOverrides.mutedColor)) setStyleProperty(root, "--ds-base-muted", pick("muted"));
+    if (accentOverride || explicit.has("accent")) {
       const accentInk = readableAccentInk(
         accent,
-        variables["--ds-panel"],
-        panelAlpha ?? 0.94,
+        overrideColor(appearanceOverrides.composerColor) ?? variables["--ds-panel"],
+        surfaceAlphas.composer ?? panelAlpha,
       );
       if (accentInk) setStyleProperty(root, "--ds-on-accent", accentInk);
     }
@@ -451,7 +518,7 @@
     setStyleProperty(root, "--ds-theme-surface-blur", "0px");
     setStyleProperty(root, "--ds-theme-font-family", "system");
     setStyleProperty(root, "--ds-theme-font-scale", "1");
-    setStyleProperty(root, "--ds-theme-surface-border-alpha", "0.14");
+    setStyleProperty(root, "--ds-theme-surface-border-alpha", String(borderOpacity === null ? 0.14 : borderOpacity / 100));
     setStyleProperty(root, "--ds-theme-surface-shadow", "soft");
     setStyleProperty(root, "--ds-theme-image-zoom", "1");
     setStyleProperty(root, "--ds-theme-image-dim", "0");
@@ -829,7 +896,8 @@
           value: node.style.getPropertyValue(property),
           priority: node.style.getPropertyPriority(property),
         });
-        node.style.setProperty(property, `var(${variable})`, "important");
+        const localColor = property.endsWith("color") && overrideNumber(appearanceOverrides.borderOpacity) !== null;
+        node.style.setProperty(property, localColor ? "var(--ds-line)" : `var(${variable})`, "important");
         metrics.styleWrites += 1;
       }
       composerBorderRestores.set(node, saved);
@@ -837,11 +905,14 @@
   };
   const resolvedMessageNodes = () => selectorNodes("message").map((node) => {
     if (!node?.hasAttribute?.("data-local-conversation-user-anchor")) return node;
-    // Current Codex user anchors span the conversation column. Prefer the
-    // adaptive native bubble, while retaining the older anchor as a fallback.
-    return node.querySelector?.(
+    const bubble = node.querySelector?.(
       '[class*="max-w-"][class*="rounded-2xl"][class*="text-start"]',
-    ) ?? node;
+    );
+    if (bubble) return bubble;
+    if (node.querySelector?.(
+      'button[data-composer-attachment-pill][data-slot="popover-trigger"][aria-haspopup="dialog"]',
+    ) && !node.querySelector?.("[data-user-message-bubble]")) return null;
+    return node;
   });
   const refreshParts = () => {
     metrics.partPasses += 1;
@@ -851,7 +922,7 @@
     addPart(desired, "header", selectorNodes("header-tint"));
     // Route-specific parts win when a generic shell collapses home and main
     // onto the same element.
-    addPart(desired, "home", selectorNodes("home-route"));
+    addPart(desired, "home", [...selectorNodes("home-route"), ...selectorNodes("work-home-route")]);
     addPart(desired, "main", [...selectorNodes("shell-main"), ...fallbackMainNodes()]);
     addPart(desired, "project-list", selectorNodes("project-selector"));
     addPart(desired, "thread", selectorNodes("thread-surface"));
@@ -888,7 +959,7 @@
     if (!CSS_PREDICATES.length) return;
     const startedAt = now();
     metrics.predicatePasses += 1;
-    CSS_PREDICATES.forEach(({ selector, attribute, branches, owner }, index) => {
+    CSS_PREDICATES.forEach(({ selector, attribute, branches }, index) => {
       // Find the rare landmarks first. Running an unanchored :has() query over
       // every element repeats subtree searches, even when the landmark is absent.
       const candidates = new Set();
@@ -908,8 +979,7 @@
       // Native editor contents never own these structural skin surfaces.
       // Their mutation observer normalizes unexpected attribute writes.
       const desired = new Set([...candidates].filter((node) =>
-        !node.closest?.('[contenteditable="true"], .ProseMirror') &&
-        (!owner || node.matches(owner)) && node.matches(selector)));
+        !node.closest?.('[contenteditable="true"], .ProseMirror') && node.matches(selector)));
       const previous = predicateNodes[index];
       for (const node of previous) {
         if (!desired.has(node)) {
@@ -954,14 +1024,18 @@
   const detectScope = () => {
     const overlay = selectorHit("overlay-menu") || selectorHit("overlay-dialog") ||
       selectorHit("overlay-popper");
+    const workHome = selectorHit("work-home-route");
     let baseState = "thread";
     if (selectorHit("settings-panel") || selectorHit("appearance-radio") ||
       stableTestidHit("theme-preview")) baseState = "settings";
-    else if (selectorHit("home-icon") || selectorHit("home-route")) baseState = "home";
+    else if (workHome || selectorHit("home-icon") || selectorHit("home-route")) baseState = "home";
     else if (!selectorHit("shell-main") && !queryAll('main, [role="main"]').length) baseState = "settings";
     const missingL1 = SELECTOR_CONTRACT.selectors
       .filter((entry) => entry.tier === "L1" && entry.required &&
-        scopeMatches(entry.scope, baseState, overlay) && !selectorHit(entry.key))
+        scopeMatches(entry.scope, baseState, overlay) && !selectorHit(entry.key)
+        // Work supplies a complete semantic home route instead of the legacy
+        // icon + ancestor pair. Other required shell/readiness checks remain.
+        && !(workHome && (entry.key === "home-icon" || entry.key === "home-route")))
       .map((entry) => entry.key);
     return {
       state: overlay ? "overlay" : baseState,
@@ -1064,7 +1138,7 @@
     // SPA route changes are observable as DOM mutations even when Chromium's
     // Navigation API emits no event. Keep verification scope and public parts
     // derived from the same post-mutation tree.
-    const predicateClass = /main-surface|_MainContentSurface_|home-banners|_homeUtilityBar_|_ComposerHomeUtilityBar_|horizontal-scroll-fade-mask|group\/project-selector|composer-surface-chrome|_ComposerLayoutRoot_|^pointer-events-none$|^absolute$/;
+    const predicateClass = /main-surface|_MainContentSurface_|home-banners|_homeUtilityBar_|_ComposerHomeUtilityBar_|horizontal-scroll-fade-mask|group\/project-selector/;
     partObserver = new MutationObserver((records) => {
       const changed = records.some((record) => {
         if (record.type !== "attributes") return true;
@@ -1139,10 +1213,8 @@
       attributes: true, attributeOldValue: true,
       attributeFilter: [
         "class", "role", "data-testid", "data-app-shell-main-surface",
-        "data-app-shell-active-page", "data-codex-composer-root", "type",
+        "data-app-shell-active-page", "data-rail-home-surface", "data-codex-composer-root", "type",
         "data-mention-list-scroll-area",
-        "data-composer-placement", "data-composer-home-utility-bar-position",
-        "data-app-action-timeline-scroll",
       ],
     });
   };

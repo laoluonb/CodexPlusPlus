@@ -44,19 +44,19 @@ fn bundled_target_renderers_and_styles_remain_byte_exact() {
     for (path, hash) in [
         (
             "assets/inject/upstream/dream-skin/windows/renderer-inject.js",
-            "3588A378FB01FC885123CA837F37F23E04C7B2804A72AF6490729907002869D3",
+            "BE78FF1FC38BCC1051B0A16DCEEEB51E8FF0A8E19ECC881CDB890B92D7E7CE15",
         ),
         (
             "assets/inject/upstream/dream-skin/windows/dream-skin.css",
-            "6CD518F4F4A2A17CCB7F4BFCF03ECF73FB3F74E9D8F3C9788751ABA06F46C828",
+            "742DEEAA7B92EFDD445F3022DCF2F8EA9AE864090EBBB57ACB385F984B8DC862",
         ),
         (
             "assets/inject/upstream/dream-skin/macos/renderer-inject.js",
-            "576C52AF236D251E815C3398A8A8DA419287E1281EBF2E05718DDD9FADB248CC",
+            "BE78FF1FC38BCC1051B0A16DCEEEB51E8FF0A8E19ECC881CDB890B92D7E7CE15",
         ),
         (
             "assets/inject/upstream/dream-skin/macos/dream-skin.css",
-            "04C15844DDCA795157E2DCF81F184D04798DC32895BC5EB3697660522BF7343E",
+            "5B96B587437872902C8962C82C57423E37A6BBA579E167FA9E750A34BCC61B7D",
         ),
         (
             "assets/inject/upstream/cidala-tiger/windows/renderer-inject.js",
