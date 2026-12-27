@@ -26,6 +26,7 @@ CRCCheck force
 AllowSkipFiles off
 Var ExistingInstall
 Var HadDesktopEntry
+Var LegacyDeleteTries
 Var BackupTries
 Var StageDir
 
