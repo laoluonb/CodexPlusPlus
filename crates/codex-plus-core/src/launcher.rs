@@ -1849,7 +1849,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                             )
                             .await?;
                             launch_extra_env =
-                                launch_env_after_codex_stopped(_settings, app_dir, instance, launch_extra_env);
+                                launch_env_after_codex_stopped(settings, app_dir, instance, launch_extra_env);
                         } else {
                             // 「启动 Codex」：不结束用户正在用的 Codex，只提示怎么退出或重启。
                             let executable_name = executable
@@ -2113,7 +2113,7 @@ impl LaunchHooks for DefaultLaunchHooks {
             } else {
                 crate::ports::find_available_loopback_port()
             };
-            let launch_extra_env = launch_env_after_codex_stopped(_settings, app_dir, instance, launch_extra_env);
+            let launch_extra_env = launch_env_after_codex_stopped(settings, app_dir, instance, launch_extra_env);
             let mut command = build_macos_open_command(app_dir, debug_port, &launch_extra_args);
             let no_proxy_env = crate::proxy::codex_launch_no_proxy_env();
             // 兼容服务的后端地址/证书与回环直连 NO_PROXY 都必须用 `open --env` 传给目标 `.app`
