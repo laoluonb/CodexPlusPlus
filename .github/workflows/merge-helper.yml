@@ -24,12 +24,12 @@ jobs:
           git merge --no-commit --no-ff FETCH_HEAD
           MERGE_EXIT=$?
           set -e
-          echo "=== MERGE_EXIT=$MERGE_EXIT ==="
-          echo "=== CONFLICTED FILES ==="
-          git diff --name-only --diff-filter=U | tee /tmp/conflicts.txt
-          echo "=== CONFLICT COUNT: $(wc -l < /tmp/conflicts.txt) ==="
-          # Save conflict list into a file on the branch for inspection
-          cp /tmp/conflicts.txt .merge-conflicts.txt
+          git diff --name-only --diff-filter=U | sort > .merge-conflicts.txt
+          echo "MERGE_EXIT=$MERGE_EXIT, conflicts=$(wc -l < .merge-conflicts.txt)"
+          cat .merge-conflicts.txt
+          # Restore .github/workflows to 3b4eec6 so GITHUB_TOKEN can push the branch
+          git checkout 3b4eec6 -- .github/workflows/
+          git rm -f --ignore-unmatch .github/workflows/merge-helper.yml .github/workflows/publish-from-run.yml || true
           git add -A
-          git commit -m "wip: 3-way merge of fork 3b4eec6 with upstream fd398d5 (unresolved conflicts marked)"
+          git commit -m "wip: 3-way merge of fork 3b4eec6 with upstream fd398d5"
           git push -f origin sync/v2.9.20-with-fork
