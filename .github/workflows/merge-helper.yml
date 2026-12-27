@@ -7,29 +7,38 @@ permissions:
   contents: write
 
 jobs:
-  merge:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-      - name: Run 3-way merge of fork 3b4eec6 + upstream fd398d5
+          ref: sync/v2.9.20-with-fork
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Regenerate renderer-inject.js & manifest.json
+        run: |
+          set -euo pipefail
+          node scripts/assemble-renderer-inject.mjs
+          # Check for any remaining conflict markers
+          if git grep -nE '^(<<<<<<< |=======$|>>>>>>> )' -- ':!*.md' ':!*.txt' ':!*.test.*'; then
+            echo "ERROR: Conflict markers still present!"
+            exit 1
+          fi
+          node scripts/release-meta.mjs check 2.9.20
+      - name: TypeScript typecheck
+        run: |
+          set -euo pipefail
+          npm --prefix apps/codex-plus-manager ci --no-audit --no-fund
+          npm --prefix apps/codex-plus-manager run check
+      - name: Commit regenerated renderer-inject
         run: |
           set -euo pipefail
           git config user.name "laoluonb"
           git config user.email "laoluonb@users.noreply.github.com"
-          git checkout -B sync/v2.9.20-with-fork 3b4eec6
-          git fetch https://github.com/BigPizzaV3/CodexPlusPlus.git main
-          set +e
-          git merge --no-commit --no-ff FETCH_HEAD
-          MERGE_EXIT=$?
-          set -e
-          git diff --name-only --diff-filter=U | sort > .merge-conflicts.txt
-          echo "MERGE_EXIT=$MERGE_EXIT, conflicts=$(wc -l < .merge-conflicts.txt)"
-          cat .merge-conflicts.txt
-          # Restore .github/workflows to 3b4eec6 so GITHUB_TOKEN can push the branch
-          git checkout 3b4eec6 -- .github/workflows/
-          git rm -f --ignore-unmatch .github/workflows/merge-helper.yml .github/workflows/publish-from-run.yml || true
-          git add -A
-          git commit -m "wip: 3-way merge of fork 3b4eec6 with upstream fd398d5"
-          git push -f origin sync/v2.9.20-with-fork
+          if ! git diff --quiet; then
+            git add assets/inject/renderer-inject.js assets/inject/renderer-inject/manifest.json
+            git commit -m "chore: regenerate renderer-inject.js and manifest.json after merge"
+            git push origin sync/v2.9.20-with-fork
+          fi
