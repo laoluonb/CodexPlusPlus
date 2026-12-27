@@ -362,11 +362,11 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, market
 }) {
   const codexHost = host === "codex";
   const [importing, setImporting] = useState(false);
-  const importZip = async (bundled = false) => {
+  const importZip = async () => {
     if (importing) return;
     setImporting(true);
     try {
-      const id = await invoke<string | null>("import_local_extension", { bundled });
+      const id = await invoke<string | null>("import_local_extension");
       if (!id) return;
       setSearch("");
       await actions.refreshUserScriptInventory();
@@ -604,8 +604,6 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, market
           {codexPane === "local" && <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
             <button className="cx-secondary" type="button" disabled={importing}
               onClick={() => void importZip()}>{t("导入拓展 ZIP")}</button>
-            {!scripts.some(script => script.package?.id === "relay-account-balance") &&
-              <button className="cx-secondary" type="button" disabled={importing} onClick={() => void importZip(true)}>{t("安装中转站余额与模型用量")}</button>}
             <small>{t("仅导入到本机，默认关闭。启用后拓展可运行本地代码。")}</small>
           </div>}
         </div>

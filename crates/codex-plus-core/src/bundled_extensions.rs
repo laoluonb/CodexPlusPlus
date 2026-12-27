@@ -35,6 +35,9 @@ pub const USAGE_STATUSLINE_KEY: &str = "bundled:usage-statusline";
 /// 请求状态条拓展包。
 pub const PROXY_REQUEST_STATUS_DIR: &str = "proxy-request-status";
 pub const PROXY_REQUEST_STATUS_KEY: &str = "bundled:proxy-request-status";
+/// 中转站余额与模型用量拓展包。
+pub const RELAY_ACCOUNT_BALANCE_DIR: &str = "relay-account-balance";
+pub const RELAY_ACCOUNT_BALANCE_KEY: &str = "bundled:relay-account-balance";
 
 /// 改成官方拓展包的内置拓展：(原内置拓展 id, 接替它的官方拓展包 key)。第三方拓展包清单里
 /// `replaces` 写原 id 仍然有效，它启用时对应的官方拓展包让位（见 `UserScriptManager` 的扫描）。
@@ -60,6 +63,9 @@ const USAGE_STATUSLINE_MAIN: &str = include_str!("../../../assets/extensions/usa
 const PROXY_REQUEST_STATUS_MANIFEST: &str = include_str!("../../../assets/extensions/proxy-request-status/codexpp.json");
 const PROXY_REQUEST_STATUS_ENGINE: &str = include_str!("../../../assets/extensions/proxy-request-status/status.js");
 const PROXY_REQUEST_STATUS_MAIN: &str = include_str!("../../../assets/extensions/proxy-request-status/main.js");
+const RELAY_ACCOUNT_BALANCE_MANIFEST: &str = include_str!("../../../assets/extensions/relay-account-balance/codexpp.json");
+const RELAY_ACCOUNT_BALANCE_RENDERER: &str = include_str!("../../../assets/extensions/relay-account-balance/renderer.js");
+const RELAY_ACCOUNT_BALANCE_BACKEND: &str = include_str!("../../../assets/extensions/relay-account-balance/backend/main.mjs");
 
 const AGENT_PET_MANIFEST: &str = include_str!("../../../assets/extensions/agent-pet/codexpp.json");
 const AGENT_PET_PET: &str = include_str!("../../../assets/extensions/agent-pet/pet.js");
@@ -148,6 +154,15 @@ pub fn proxy_request_status_files() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+/// 中转站余额与模型用量拓展包的全部文件。
+pub fn relay_account_balance_files() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("codexpp.json", RELAY_ACCOUNT_BALANCE_MANIFEST.as_bytes().to_vec()),
+        ("renderer.js", RELAY_ACCOUNT_BALANCE_RENDERER.as_bytes().to_vec()),
+        ("backend/main.mjs", RELAY_ACCOUNT_BALANCE_BACKEND.as_bytes().to_vec()),
+    ]
+}
+
 /// 已下架的官方拓展包目录名：`materialize` 时如在 `<配置目录>/bundled_extensions` 发现旧残留目录则自动清理。
 pub const RETIRED_BUNDLED_DIRS: &[&str] = &[USAGE_STATUSLINE_DIR];
 
@@ -158,6 +173,7 @@ pub fn packages() -> Vec<(&'static str, Vec<(&'static str, Vec<u8>)>)> {
         (TYPING_EFFECTS_DIR, typing_effects_files()),
         (IMAGE_OVERLAY_DIR, image_overlay_files()),
         (PROXY_REQUEST_STATUS_DIR, proxy_request_status_files()),
+        (RELAY_ACCOUNT_BALANCE_DIR, relay_account_balance_files()),
     ]
 }
 

@@ -340,6 +340,46 @@ impl UserScriptManager {
         Ok(())
     }
 
+    /// 中转站余额与模型用量由独立 ZIP 拓展改为官方内置拓展：
+    /// - 首次迁移时，若用户之前装过 `user:relay-account-balance`，继承它的启停状态与配置，并清理旧的用户目录
+    ///   （清理失败时也强制停用旧条目，避免列表重复、后台重复启动或重复请求余额）。
+    /// - 新用户首次见到时默认启用。
+    /// - 已迁移过（配置或开关里已有 `bundled:relay-account-balance`）则不再改动。
+    pub fn migrate_bundled_relay_account_balance(&self) -> anyhow::Result<bool> {
+        let bundled_key = crate::bundled_extensions::RELAY_ACCOUNT_BALANCE_KEY;
+        let legacy_dir = self.user_dir.join(crate::bundled_extensions::RELAY_ACCOUNT_BALANCE_DIR);
+        let legacy_key = format!("user:{}", crate::bundled_extensions::RELAY_ACCOUNT_BALANCE_DIR);
+
+        let _guard = self.lock_for_update()?;
+        let mut config = self.load_config_for_update()?;
+        if config.configs.contains_key(bundled_key) || config.scripts.contains_key(bundled_key) {
+            return Ok(false);
+        }
+
+        let has_legacy = config.scripts.contains_key(&legacy_key)
+            || config.configs.contains_key(&legacy_key)
+            || legacy_dir.exists();
+        if has_legacy {
+            let enabled = config.scripts.get(&legacy_key).copied().unwrap_or(false);
+            if let Some(legacy_cfg) = config.configs.get(&legacy_key).cloned() {
+                config.configs.insert(bundled_key.to_string(), legacy_cfg);
+            }
+            config.scripts.insert(bundled_key.to_string(), enabled);
+            let legacy_removed = !legacy_dir.exists() || fs::remove_dir_all(&legacy_dir).is_ok();
+            if legacy_removed {
+                config.scripts.remove(&legacy_key);
+                config.configs.remove(&legacy_key);
+            } else {
+                config.scripts.insert(legacy_key, false);
+            }
+        } else {
+            config.scripts.insert(bundled_key.to_string(), true);
+        }
+
+        self.save_config_unlocked(&config)?;
+        Ok(true)
+    }
+
     /// 官方拓展包的一次性迁移：配置与开关里都还没有它时写入；返回是否写了。
     fn migrate_bundled(&self, key: &str, values: Map<String, Value>, enabled: bool) -> anyhow::Result<bool> {
         let _guard = self.lock_for_update()?;
@@ -2206,6 +2246,12 @@ pub(crate) fn default_user_script_manager_for_settings(settings_path: PathBuf) -
         if let Err(error) = manager.migrate_bundled_builtins(&settings) {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "bundled_extensions.builtin_migration_failed",
+                json!({ "error": format!("{error:#}") }),
+            );
+        }
+        if let Err(error) = manager.migrate_bundled_relay_account_balance() {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "bundled_extensions.relay_account_balance_migration_failed",
                 json!({ "error": format!("{error:#}") }),
             );
         }
