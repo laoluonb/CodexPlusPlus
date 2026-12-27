@@ -19,7 +19,7 @@ jobs:
           git config user.name "laoluonb"
           git config user.email "laoluonb@users.noreply.github.com"
           git checkout -B sync/v2.9.20-with-fork 3b4eec6
-          git fetch https://github.com/BigPizzaV3/CodexPlusPlus.git fd398d5
+          git fetch https://github.com/BigPizzaV3/CodexPlusPlus.git main
           set +e
           git merge --no-commit --no-ff FETCH_HEAD
           MERGE_EXIT=$?
