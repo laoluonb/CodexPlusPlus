@@ -1,3 +1,4 @@
+import { withMarketTimeout } from "./script-market-model.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -55,6 +56,8 @@ function harness(actionNames: string[] = []) {
     },
     t: (value: string) => value,
     isSuccessStatus: (status: string) => status === "ok",
+    withMarketTimeout,
+    setScriptMarketError: () => {},
     marketRequest: { current: null },
     inventorySequence: { current: 0 },
     setScriptMarket: (update: (previous: unknown) => unknown) => { state.market = update(state.market); },

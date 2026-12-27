@@ -1011,16 +1011,8 @@ impl Default for DreamSkinThemeConfig {
         #[cfg(not(windows))]
         {
             extra_fields.insert(
-                "promoTitle".to_string(),
-                Value::String("感谢 Passion8 赞助".to_string()),
-            );
-            extra_fields.insert(
-                "promoSub".to_string(),
-                Value::String("passion8.cc".to_string()),
-            );
-            extra_fields.insert(
-                "promoUrl".to_string(),
-                Value::String("https://passion8.cc/register?aff=TuPe".to_string()),
+                "image".to_string(),
+                Value::String("portal-hero.png".to_string()),
             );
         }
         Self {
@@ -1465,6 +1457,10 @@ pub enum NativeAuthSelection {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BackendSettings {
+    #[serde(rename = "codexHomePath", default)]
+    pub codex_home_path: String,
+    #[serde(rename = "workspacesPath", default)]
+    pub workspaces_path: String,
     /// 读取快照的版本，只用于条件保存，不写入 settings.json。
     #[serde(rename = "revision", default, skip_serializing_if = "String::is_empty")]
     pub settings_revision: String,
@@ -2119,6 +2115,8 @@ pub struct BackendSettings {
 impl Default for BackendSettings {
     fn default() -> Self {
         Self {
+            codex_home_path: String::new(),
+            workspaces_path: String::new(),
             settings_revision: String::new(),
             dictation: DictationSettings::default(),
             web_search: WebSearchSettings::default(),
@@ -4341,6 +4339,11 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "relayPreserveNonproviderSettings");
     target.remove("codexAppPluginAutoExpand");
     target.remove("computerUseGuardEnabled");
+    for key in ["codexHomePath", "workspacesPath"] {
+        if let Some(value) = source.get(key).and_then(Value::as_str) {
+            target.insert(key.to_string(), Value::String(value.trim().to_string()));
+        }
+    }
     if let Some(value) = source.get("codexAppPath").and_then(Value::as_str) {
         target.insert("codexAppPath".to_string(), Value::String(value.to_string()));
     }
@@ -5376,6 +5379,8 @@ fn preserve_unknown_settings_fields(
     Ok(())
 }
 fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendSettings {
+    settings.codex_home_path = settings.codex_home_path.trim().to_string();
+    settings.workspaces_path = settings.workspaces_path.trim().to_string();
     migrate_protocol_proxy_auto_retry_attempts(&mut settings);
     settings.usage_history_storage_mib = settings.usage_history_storage_mib.clamp(
         USAGE_HISTORY_MIN_STORAGE_MIB,
@@ -5433,6 +5438,12 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         normalize_image_overlay_fit_mode(&settings.codex_app_image_overlay_fit_mode);
     settings.codex_app_dream_skin_theme =
         normalize_dream_skin_theme(&settings.codex_app_dream_skin_theme);
+    for key in ["promoTitle", "promoSub", "promoUrl"] {
+        settings
+            .codex_app_dream_skin_theme_config
+            .extra_fields
+            .remove(key);
+    }
     if settings.codex_app_dream_skin_theme_config == DreamSkinThemeConfig::default()
         && settings.codex_app_dream_skin_theme != default_dream_skin_theme()
     {
@@ -8739,6 +8750,32 @@ goals = true
             .update(json!({ "codexAppSessionDeleteSkipConfirm": false }))
             .unwrap();
         assert!(!store.load().unwrap().codex_app_session_delete_skip_confirm);
+    }
+
+    #[test]
+    fn fork_data_paths_survive_partial_updates_and_can_be_cleared() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(temp.path().join("settings.json"));
+        let updated = store
+            .update(json!({
+                "codexHomePath": " C:/Portable/CodexData ",
+                "workspacesPath": " D:/Workspaces "
+            }))
+            .unwrap();
+        assert_eq!(updated.codex_home_path, "C:/Portable/CodexData");
+        assert_eq!(updated.workspaces_path, "D:/Workspaces");
+
+        store.update(json!({ "updateAutoDownload": false })).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.codex_home_path, updated.codex_home_path);
+        assert_eq!(loaded.workspaces_path, updated.workspaces_path);
+
+        store
+            .update(json!({ "codexHomePath": "", "workspacesPath": "" }))
+            .unwrap();
+        let loaded = store.load().unwrap();
+        assert!(loaded.codex_home_path.is_empty());
+        assert!(loaded.workspaces_path.is_empty());
     }
 
     #[test]

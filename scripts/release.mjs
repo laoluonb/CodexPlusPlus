@@ -66,7 +66,8 @@ if (dirty.length) fail(`有未提交的改动，先提交或还原：\n  ${dirty
 step("工作区干净（CHANGELOG.md 除外）");
 
 // 2. 与远端同步：本地不能落后 origin/main，否则推送会被拒或发出旧代码。
-run("git", ["fetch", "origin", "main", "--tags", "--quiet"]);
+// fork 与上游可能使用同名但不同提交的历史 tag，只同步发版所需的 main。
+run("git", ["fetch", "--no-tags", "origin", "main", "--quiet"]);
 if (!tryRun("git", ["merge-base", "--is-ancestor", "origin/main", "HEAD"]).ok) {
   fail("本地 main 落后于 origin/main，先 git pull --rebase");
 }
@@ -173,6 +174,6 @@ step(`已打 tag ${tag} → ${run("git", ["rev-parse", "--short", "HEAD"])}`);
 execFileSync("git", ["push", "--atomic", "origin", "HEAD:refs/heads/main", `refs/tags/${tag}`], { cwd: root, stdio: "inherit" });
 
 const repo = tryRun("gh", ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]);
-const slug = repo.ok ? repo.out : "BigPizzaV3/CodexPlusPlus";
+const slug = repo.ok ? repo.out : "laoluonb/CodexPlusPlus";
 console.log(`\n✓ 已推送 ${tag}。CI 会建草稿 Release → 构建附件 → 附件齐了自动发布（约 10 分钟）：`);
 console.log(`  https://github.com/${slug}/actions/workflows/release-assets.yml`);

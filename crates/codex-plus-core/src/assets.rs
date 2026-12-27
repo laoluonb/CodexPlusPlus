@@ -185,7 +185,7 @@ const STEPWISE_SCRIPT: &str = concat!(
     "\n})();\n",
 );
 pub const DIAGNOSTIC_BUILD_ID: &str = "diag-20260518-1";
-const DREAM_SKIN_RENDERER_REVISION: &str = "28-dream-skin-local-video";
+const DREAM_SKIN_RENDERER_REVISION: &str = "29-dream-skin-1.5.21-local-video";
 
 pub fn renderer_script() -> &'static str {
     RENDERER_SCRIPT
@@ -379,16 +379,31 @@ fn dream_skin_target_runtime_script(settings: &BackendSettings, include_art: boo
                 .expect("dream skin target art should serialize")
         )
     });
-    let skin_api_bootstrap = dream_skin_skin_api_bootstrap_script(&theme);
-    let video_install = if video { include_str!("../../../assets/inject/dream-skin-local-video.js") } else { "" };
-    // 上游 snow-skin/renderer-inject.js 按字节锁定，但漏声明了 HOME_UTILITY_CLASS（#3894）。
+    let official_dream_skin = engine == "dream-skin";
+    let skin_api_bootstrap = if official_dream_skin {
+        String::new()
+    } else {
+        dream_skin_skin_api_bootstrap_script(&theme)
+    };
+    let state_compatibility = if official_dream_skin {
+        String::new()
+    } else {
+        String::from(
+            "const state = window.__CODEX_DREAM_SKIN_STATE__ || window.__CODEX_GLASS_VISION_SKIN_STATE__;\nif (state) {\n  state.version = `codex-plus:${String(window.__CODEX_PLUS_DREAM_SKIN_PLATFORM__ || 'unknown')}:${window.__CODEX_PLUS_DREAM_SKIN_TARGET_ENGINE__}:r${window.__CODEX_PLUS_DREAM_SKIN_RUNTIME_REVISION__}`;\n  state.observer?.disconnect?.();\n  if (state.timer) clearInterval(state.timer);\n  state.observer = null;\n  state.timer = null;\n}\n",
+        )
+    };
     let snow_compat = if engine == "snow" {
         "const HOME_UTILITY_CLASS = \"dream-home-utility\";\n"
     } else {
         ""
     };
+    let video_install = if video {
+        include_str!("../../../assets/inject/dream-skin-local-video.js")
+    } else {
+        ""
+    };
     payload = format!(
-        "(() => {{\nwindow.__CODEX_PLUS_EXTERNAL_DREAM_SKIN_RUNTIME__ = true;\nwindow.__CODEX_PLUS_CLEAR_DREAM_SKIN__?.();\n{}window.__CODEX_PLUS_DREAM_SKIN_ART_SIGNATURE__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_THEME__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_RUNTIME_REVISION__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_TARGET_ENGINE__ = {};\n{}{snow_compat}const result = {};\nconst state = window.__CODEX_DREAM_SKIN_STATE__ || window.__CODEX_GLASS_VISION_SKIN_STATE__;\nif (state) {{\n  state.version = `codex-plus:${{String(window.__CODEX_PLUS_DREAM_SKIN_PLATFORM__ || 'unknown')}}:${{window.__CODEX_PLUS_DREAM_SKIN_TARGET_ENGINE__}}:r${{window.__CODEX_PLUS_DREAM_SKIN_RUNTIME_REVISION__}}`;\n{video_install}\n}}\nwindow.__CODEX_PLUS_DREAM_SKIN_PAYLOAD_SIGNATURE__ = {};\nreturn result;\n}})()",
+        "(() => {{\nwindow.__CODEX_PLUS_EXTERNAL_DREAM_SKIN_RUNTIME__ = true;\nwindow.__CODEX_PLUS_CLEAR_DREAM_SKIN__?.();\n{}window.__CODEX_PLUS_DREAM_SKIN_ART_SIGNATURE__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_THEME__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_RUNTIME_REVISION__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_TARGET_ENGINE__ = {};\n{}{snow_compat}const result = {};\n{}{{ const state = window.__CODEX_DREAM_SKIN_STATE__ || window.__CODEX_GLASS_VISION_SKIN_STATE__; if (state) {{ {video_install} }} }}\nwindow.__CODEX_PLUS_DREAM_SKIN_PAYLOAD_SIGNATURE__ = {};\nreturn result;\n}})()",
         art_assignment.unwrap_or_default(),
         serde_json::to_string(&dream_skin_art_content_signature(settings)).unwrap(),
         theme,
@@ -396,6 +411,7 @@ fn dream_skin_target_runtime_script(settings: &BackendSettings, include_art: boo
         serde_json::to_string(engine).unwrap(),
         skin_api_bootstrap,
         payload,
+        state_compatibility,
         serde_json::to_string(&payload_revision).unwrap(),
     );
     payload

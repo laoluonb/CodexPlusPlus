@@ -1736,7 +1736,7 @@ impl LaunchHooks for DefaultLaunchHooks {
         &self,
         app_dir: &Path,
         debug_port: u16,
-        _settings: &BackendSettings,
+        settings: &BackendSettings,
         extra_args: &[String],
         instance: &LaunchInstance,
     ) -> anyhow::Result<CodexLaunch> {
@@ -1745,12 +1745,12 @@ impl LaunchHooks for DefaultLaunchHooks {
         // 兼容服务开着时，让窗口信任它的自签证书（只认这一张，不关闭证书校验）。
         let home = instance.codex_home.clone().unwrap_or_else(crate::relay_config::default_codex_home_dir);
         anyhow::ensure!(
-            !_settings.chatgpt_compat_enabled
+            !settings.chatgpt_compat_enabled
                 || !crate::chatgpt_compat_apply::enabled_for(&home)
                 || crate::chatgpt_compat::running(),
             "无法确认本地登录兼容服务的归属，已取消启动"
         );
-        launch_extra_args.extend(chatgpt_compat_launch_args(_settings, &home));
+        launch_extra_args.extend(chatgpt_compat_launch_args(settings, &home));
         let isolated_multi_instance =
             std::env::var_os("CODEX_PLUS_MULTI_INSTANCE").is_some_and(|value| value == "1");
         // 打包版（MSIX/Store）上的多开必须另走一条路。
@@ -1765,7 +1765,7 @@ impl LaunchHooks for DefaultLaunchHooks {
         // 上实例自己的 CODEX_HOME / --user-data-dir / 调试端口拉起 exe。该 cmdlet 属
         // 非契约接口，失败时按下面的 fallback 退回原有按路径启动（至少不比旧行为更差）。
         #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut launch_extra_env = codex_launch_env(_settings, app_dir, &home);
+        let mut launch_extra_env = codex_launch_env(settings, app_dir, &home);
         if cfg!(windows) && isolated_multi_instance {
             match launch_packaged_multi_instance(
                 app_dir,
@@ -1883,7 +1883,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                 // AUMID 激活无法携带环境变量，直接走包上下文 wrapper 以确保环境变量生效。
                 #[cfg(windows)]
                 if !launch_extra_env.is_empty() {
-                    if _settings.chatgpt_compat_enabled {
+                    if settings.chatgpt_compat_enabled {
                         let env_keys: Vec<&str> =
                             launch_extra_env.iter().map(|(k, _)| *k).collect();
                         let has_spki_arg = crate::packaged_launch::expected_compat_spki_arg(
@@ -2123,7 +2123,7 @@ impl LaunchHooks for DefaultLaunchHooks {
             if let Some(index) = command.iter().position(|part| part == "--args") {
                 command.splice(index..index, env_args);
             }
-            if _settings.chatgpt_compat_enabled {
+            if settings.chatgpt_compat_enabled {
                 let env_keys: Vec<&str> = launch_extra_env.iter().map(|(k, _)| *k).collect();
                 let _ = crate::diagnostic_log::append_diagnostic_log(
                     "launcher.chatgpt_compat_launch_attached",
@@ -2164,6 +2164,12 @@ impl LaunchHooks for DefaultLaunchHooks {
             .stderr(Stdio::null())
             // 兼容服务与额外启动开关的环境变量随进程环境带给桌面。
             .envs(launch_extra_env.iter().map(|(k, v)| (*k, v.as_str())));
+        if !settings.codex_home_path.trim().is_empty() {
+            child_command.env("CODEX_HOME", settings.codex_home_path.trim());
+        }
+        if !settings.workspaces_path.trim().is_empty() {
+            child_command.env("CODEX_WORKSPACES_PATH", settings.workspaces_path.trim());
+        }
         if let Some(user_data_dir) = multi_instance_user_data_dir_from_args(&launch_extra_args) {
             child_command.env("CODEX_ELECTRON_USER_DATA_PATH", user_data_dir);
         } else if isolated_multi_instance {

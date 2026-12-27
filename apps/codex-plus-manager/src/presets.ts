@@ -173,8 +173,19 @@ export const PRESETS: ProviderPreset[] = [
     modelList: ["LongCat-Flash-Chat"],
     websiteUrl: "https://longcat.chat/platform",
   },
+  {
+    id: "ugqai",
+    name: "UGQai",
+    category: "aggregator",
+    baseUrl: "https://ugq.ai/v1",
+    protocol: "responses",
+    model: "gpt-5.6-sol",
+    modelList: ["gpt-5.6-sol", "codex-auto-review", "gpt-5.4", "gpt-5.4-mini", "gpt-5.5", "gpt-5.6-terra"],
+    websiteUrl: "https://ugq.ai/",
+    apiKeyUrl: "https://ugq.ai/",
+  },
 
-  // ── 聚合/中转（赞助商不在这里，见 sponsorPresets）──
+  // ── 聚合/中转 ──
   {
     id: "siliconflow",
     name: "SiliconFlow",
@@ -231,55 +242,12 @@ export const PRESETS: ProviderPreset[] = [
 /** 推荐清单（ads.json 归一后的 load_ads 结果）里与赞助商预设有关的部分。 */
 export type SponsorAdsPayload = { ads?: unknown[]; topAds?: unknown[] } | null | undefined;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function text(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function isWebUrl(value: string): boolean {
-  return /^https?:\/\/[^\s/]\S*$/i.test(value);
-}
-
-function sponsorPreset(ad: unknown, now: Date): ProviderPreset | null {
-  if (!isRecord(ad) || ad.type !== "sponsor" || !isRecord(ad.preset)) return null;
-  if (isAdExpired(ad.expires_at, now)) return null;
-  const preset = ad.preset;
-  const id = text(preset.id);
-  const name = text(preset.name);
-  const baseUrl = text(preset.baseUrl);
-  const protocol = preset.protocol;
-  if (!id || !name || !isWebUrl(baseUrl) || (protocol !== "responses" && protocol !== "chatCompletions")) return null;
-  const modelList = Array.isArray(preset.modelList) ? preset.modelList.map(text).filter(Boolean) : [];
-  const websiteUrl = text(preset.websiteUrl);
-  const apiKeyUrl = text(preset.apiKeyUrl);
-  return {
-    id,
-    name,
-    ...(isWebUrl(websiteUrl) ? { websiteUrl } : {}),
-    ...(isWebUrl(apiKeyUrl) ? { apiKeyUrl } : {}),
-    category: "aggregator",
-    baseUrl,
-    protocol,
-    model: text(preset.model),
-    ...(modelList.length ? { modelList } : {}),
-  };
-}
-
 /**
- * 赞助商预设不内置：只来自远端推荐清单里赞助位的 `preset` 字段，按清单顺序（置顶位在前），
- * 过了 `expires_at` 就不再出现，纯日期保留至本地当天结束。清单没拉到时没有赞助商预设。
+ * 本 fork 固定使用 UGQai。保留上游调用接口，但远端清单不能替换本地地址、模型或增加赞助商。
  */
-export function sponsorPresets(payload: SponsorAdsPayload, now: Date = new Date()): ProviderPreset[] {
-  const seen = new Set<string>();
-  const presets: ProviderPreset[] = [];
-  for (const ad of [...(payload?.topAds ?? []), ...(payload?.ads ?? [])]) {
-    const preset = sponsorPreset(ad, now);
-    if (!preset || seen.has(preset.id)) continue;
-    seen.add(preset.id);
-    presets.push(preset);
-  }
-  return presets;
+export function sponsorPresets(_payload?: SponsorAdsPayload, _now: Date = new Date()): ProviderPreset[] {
+  return PRESETS.filter((preset) => preset.id === "ugqai").map((preset) => ({
+    ...preset,
+    ...(preset.modelList ? { modelList: [...preset.modelList] } : {}),
+  }));
 }

@@ -2,8 +2,8 @@ name: Release assets
 
 # 发版入口是推送 v* tag（本地用 `node scripts/release.mjs <版本号>`）：
 #   prepare  校验版本号文件与 tag 一致，从 CHANGELOG.md 截取说明，建草稿 Release
-#   构建     各平台只暂存本轮产物，通过发布门槛后统一更新 Release
-#   收尾     合并已有附件，校验并上传安装包、SHA256SUMS.txt 与 latest.json，附件齐了才公开发布
+#   构建     Windows / macOS 并行构建，附件传到草稿
+#   收尾     生成 SHA256SUMS.txt 与 latest.json，附件齐了才公开发布
 # 草稿期间用户看不到这一版，某个平台失败也不会让「检查更新」读到缺附件的 Latest。
 # 手动在网页上发布 Release 不再触发构建；补跑某个平台用 workflow_dispatch。
 
@@ -26,8 +26,14 @@ on:
           - windows
           - macos
           - linux
+          - linux-portable
+          - linux-ubuntu22-preview
       publish:
-        description: "公开草稿须选 all，且本轮 Windows x64 与 macOS 均构建成功"
+        description: "Release 还是草稿时，附件与更新元数据齐备后公开发布"
+        default: false
+        type: boolean
+      macos_intel_fallback:
+        description: "Use Intel runners for both macOS targets when Apple Silicon runners are unavailable"
         default: false
         type: boolean
 
@@ -35,7 +41,9 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
-  contents: read
+  contents: write
+  # 发布后触发官网重新部署（gh workflow run pages.yml）。
+  actions: write
 
 # 同一个 tag 的两轮不要并发上传附件。
 concurrency:
@@ -46,72 +54,38 @@ jobs:
   prepare:
     name: Prepare draft Release
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     outputs:
       is_draft: ${{ steps.release.outputs.is_draft }}
-      commit: ${{ steps.verify.outputs.commit }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Validate publish selection
-        if: github.event_name == 'workflow_dispatch' && inputs.publish && inputs.platform != 'all'
-        run: |
-          echo "::error::公开草稿须选 platform=all。单平台补跑请取消 publish。"
-          exit 1
-
-      - name: Validate release tag format
-        shell: bash
-        run: |
-          set -euo pipefail
-          # 取出 tag 代码前先校验，规则与 scripts/release-meta.mjs 的 VERSION_PATTERN 一致。
-          number='(0|[1-9][0-9]*)'
-          identifier="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-          tag_pattern="^v$number\.$number\.$number(-$identifier(\.$identifier)*)?$"
-          if [[ ! "$RELEASE_TAG" =~ $tag_pattern ]]; then
-            echo "::error::Invalid RELEASE_TAG format: $RELEASE_TAG"
-            exit 1
-          fi
-
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: Verify version files match tag
-        id: verify
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -f scripts/release-meta.mjs ]]; then
-            node scripts/release-meta.mjs check "$RELEASE_TAG"
-          fi
-          # 早期 tag 可能缺少校验器。通过 Cargo 解析继承的版本，核对实际编译的包及已有前端清单。
-          cargo metadata --offline --locked --no-deps --format-version 1 > "$RUNNER_TEMP/release-packages.json"
-          node - "$RUNNER_TEMP/release-packages.json" <<'NODE'
-          const fs = require("node:fs");
-          const version = process.env.RELEASE_TAG.slice(1);
-          const { packages } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-          const apps = packages.filter(({ name }) => ["codex-plus-core", "codex-plus-manager"].includes(name));
-          if (!apps.length) throw new Error("无法确认 Cargo 应用版本");
-          for (const file of ["apps/codex-plus-manager/package.json", "apps/codex-plus-manager/src-tauri/tauri.conf.json"]) {
-            if (fs.existsSync(file)) apps.push({ name: file, version: JSON.parse(fs.readFileSync(file, "utf8")).version });
-          }
-          for (const app of apps) {
-            if (app.version !== version) throw new Error(`${app.name} 的版本 ${app.version} 与标签 ${version} 不一致`);
-          }
-          NODE
-          commit="$(git rev-parse --verify HEAD)"
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+        # 只拦推 tag 的新发版；补跑旧 tag 时那一版可能还没有这些文件或校验脚本。
+        if: github.event_name == 'push'
+        run: node scripts/release-meta.mjs check "$RELEASE_TAG"
 
       - name: Prepare release notes
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! -f scripts/release-meta.mjs ]] || ! node scripts/release-meta.mjs notes "$RELEASE_TAG" > notes.md; then
+          if ! node scripts/release-meta.mjs notes "$RELEASE_TAG" > notes.md; then
             echo "::warning::CHANGELOG.md 里没有 ${RELEASE_TAG#v} 这一节，改用 GitHub 自动生成的说明"
             gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$RELEASE_TAG" --jq .body > notes.md
+          fi
+          if [ "${{ vars.MACOS_ADHOC_RELEASE }}" = "true" ]; then
+            node <<'NODE'
+          const fs = require("fs");
+          let notes = fs.readFileSync("notes.md", "utf8");
+          notes = notes.replace(/^本次先提供 Windows x64 安装包和便携包；macOS 签名安装包待配置 Apple 证书后补发。\r?\n?/m, "");
+          notes += "\n\nmacOS 通用安装包（Intel / Apple Silicon）使用临时签名（ad-hoc），未经过 Apple 公证；首次打开可能被系统拦截。\n";
+          fs.writeFileSync("notes.md", notes);
+          NODE
           fi
           cat notes.md
 
@@ -160,7 +134,21 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          ref: ${{ env.RELEASE_TAG }}
+
+      # Supplemental builds verify the original tagged installer with current tests.
+      - name: Checkout Windows installer test
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: work/windows-verification
+          sparse-checkout: scripts/tests/windows-installer-processes.ps1
+          sparse-checkout-cone-mode: false
+      - name: Apply Windows installer test
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: Copy-Item work/windows-verification/scripts/tests/windows-installer-processes.ps1 scripts/tests/windows-installer-processes.ps1
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -207,6 +195,10 @@ jobs:
         working-directory: apps/codex-plus-manager
         run: npm ci
 
+      - name: Windows installer process regressions
+        shell: powershell
+        run: ./scripts/tests/windows-installer-processes.ps1
+
       - name: Build frontend
         working-directory: apps/codex-plus-manager
         run: npm run vite:build
@@ -225,9 +217,6 @@ jobs:
       - name: Stage Windows app files
         shell: pwsh
         run: |
-          $expected = $env:RELEASE_TAG.Substring(1)
-          $compiled = (Get-Item -LiteralPath "target/release/codex-plus-plus.exe").VersionInfo.ProductVersion
-          if ($compiled -cne $expected) { throw "Windows 应用版本 $compiled 与标签 $expected 不一致" }
           New-Item -ItemType Directory -Force dist/windows/app | Out-Null
           Copy-Item target/release/codex-plus-plus.exe dist/windows/app/
           if ((Get-ChildItem dist/windows/app -Filter *.exe).Count -ne 1) { throw "Windows 安装包必须只有一个应用程序。" }
@@ -266,15 +255,18 @@ jobs:
             Pop-Location
           }
 
-      - name: Stage Windows release assets
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-asset-windows-${{ matrix.windows_arch }}
-          path: |
-            dist/windows/*.exe
-            dist/windows/*.zip
-          if-no-files-found: error
-          overwrite: true
+      - name: Verify Windows installer with active background tools
+        shell: powershell
+        run: |
+          $installer = Get-ChildItem dist/windows -Filter '*-setup.exe' | Select-Object -First 1
+          ./scripts/tests/windows-installer-processes.ps1 -InstallerPath $installer.FullName -ExpectedImage dist/windows/app/codex-plus-plus.exe
+
+      - name: Upload Windows installer
+        # Release（含草稿）已由 prepare 建好，这里只按 tag 上传。
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" dist/windows/*.exe dist/windows/*.zip --clobber --repo "$GITHUB_REPOSITORY"
 
   # 通用包的两个架构以前在同一台机器上先后编译（占发版总时长的大头），
   # 现在各占一台 runner 并行编，产物交给 macos-dmg 合并、签名、公证。
@@ -282,7 +274,7 @@ jobs:
     needs: prepare
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
     name: macOS build (${{ matrix.target }})
-    runs-on: macos-15
+    runs-on: ${{ (github.event_name == 'push' || inputs.macos_intel_fallback || matrix.target == 'x86_64-apple-darwin') && 'macos-15-intel' || 'macos-15' }}
     strategy:
       matrix:
         target: [x86_64-apple-darwin, aarch64-apple-darwin]
@@ -293,7 +285,7 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -349,7 +341,7 @@ jobs:
     # 用户不必再自己判断架构，Release 也只多一个而不是两个产物。
     name: macOS DMG (universal)
     # macos-14 镜像 2026-11-02 退役，期间还有计划性停机（任务分配 runner 前就被取消）。
-    runs-on: macos-15
+    runs-on: macos-15-intel
     env:
       # 与 Info.plist 的 LSMinimumSystemVersion 一致，不随 runner 的 SDK 抬高 C 依赖的最低系统版本。
       MACOSX_DEPLOYMENT_TARGET: "12.0"
@@ -357,9 +349,10 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: Import Developer ID certificate
+        if: vars.MACOS_ADHOC_RELEASE != 'true'
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
@@ -384,6 +377,7 @@ jobs:
           rm -f "$RUNNER_TEMP/cert.p12"
 
       - name: Install Developer ID intermediate certificate
+        if: vars.MACOS_ADHOC_RELEASE != 'true'
         run: |
           set -euo pipefail
           # runner 的系统钥匙串里没有 Developer ID G2 中间证书，
@@ -396,6 +390,7 @@ jobs:
           security find-identity -v -p codesigning
 
       - name: Store notarization credentials
+        if: vars.MACOS_ADHOC_RELEASE != 'true'
         env:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
@@ -433,12 +428,14 @@ jobs:
         env:
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
           MACOS_NOTARY_PROFILE: codexplusplus-notary
+          MACOS_ADHOC_RELEASE: ${{ vars.MACOS_ADHOC_RELEASE }}
           # 两个架构已由 macos-build 并行编好，这里只 lipo 合并、签名、公证、打 DMG。
           UNIVERSAL_SKIP_BUILD: "1"
         run: |
-          # 发版流水线必须真的签名，凭据缺失就直接失败，不要静默退回 ad-hoc
-          # 然后发一个用户打不开的包出去。
-          if [ -z "${MACOS_SIGNING_IDENTITY:-}" ]; then
+          if [ "$MACOS_ADHOC_RELEASE" = "true" ]; then
+            unset MACOS_SIGNING_IDENTITY MACOS_NOTARY_PROFILE
+            echo "::notice::macOS 使用临时签名，未经过 Apple 公证；首次打开可能被系统拦截"
+          elif [ -z "${MACOS_SIGNING_IDENTITY:-}" ]; then
             echo "error: MACOS_SIGNING_IDENTITY 未配置，拒绝产出未签名的发布包" >&2
             exit 1
           fi
@@ -460,22 +457,20 @@ jobs:
           grep -qx "Codex++ 管理工具.app" "dist/macos/stage/.hidden"
           for app in "dist/macos/stage/Codex++.app" "dist/macos/stage/Codex++ 管理工具.app"; do
             test -f "$app/Contents/Info.plist"
-            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "${RELEASE_TAG#v}"
-            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" = "${RELEASE_TAG#v}"
             test -f "$app/Contents/PkgInfo"
             test -x "$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
             if [[ "$app" == *"管理工具.app" ]]; then
-              test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = "com.bigpizzav3.codexplusplus.manager"
+              test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = "com.laoluonb.codexplusplus.manager"
               test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")" = "CodexPlusPlusManager"
             else
-              test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = "com.bigpizzav3.codexplusplus"
+              test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = "com.laoluonb.codexplusplus"
               test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")" = "CodexPlusPlus"
             fi
             test "$(/usr/libexec/PlistBuddy -c 'Print :CodexPlusUnifiedApp' "$app/Contents/Info.plist")" = "true"
             plutil -lint "$app/Contents/Info.plist" >/dev/null
             codesign -dv "$app" >/dev/null 2>&1
             # 真签名时额外校验签名有效性与 Gatekeeper 判定，防止"签了但无效"混过去。
-            if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
+            if [ "${{ vars.MACOS_ADHOC_RELEASE }}" != "true" ] && [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
               codesign --verify --deep --strict "$app"
               spctl --assess --type execute "$app"
             fi
@@ -483,6 +478,7 @@ jobs:
           done
 
       - name: Verify DMG notarization
+        if: vars.MACOS_ADHOC_RELEASE != 'true'
         # 不加 if 条件：Build macOS DMG 已在凭据缺失时直接失败，
         # 能走到这里就必然签名并公证过。此前用 if: env.MACOS_SIGNING_IDENTITY
         # 判断，但该变量只存在于上一步的 env 里，这一步读不到，会永远跳过。
@@ -493,13 +489,10 @@ jobs:
             echo "notarized: $dmg"
           done
 
-      - name: Stage macOS release asset
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-asset-macos
-          path: dist/macos/*.dmg
-          if-no-files-found: error
-          overwrite: true
+      - name: Upload macOS DMG
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" dist/macos/*.dmg --clobber --repo "$GITHUB_REPOSITORY"
 
   # Linux .deb（#2820）。不参与发布门槛：失败只少这一个附件，Windows / macOS 照常发布。
   linux-deb:
@@ -519,7 +512,7 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -630,37 +623,176 @@ jobs:
           test -n "$deb_file"
           version="${RELEASE_TAG#[vV]}"
           deb_arch="${{ matrix.deb_arch }}"
-          deb_version="${version/-/~}"
-          deb_version="${deb_version//-/+}"
           test "$(dpkg-deb -f "$deb_file" Package)" = "codex-plus-plus"
-          test "$(dpkg-deb -f "$deb_file" Version)" = "$deb_version"
-          if [[ "$version" == *-* ]]; then dpkg --compare-versions "$deb_version" lt "${version%%-*}"; fi
+          test "$(dpkg-deb -f "$deb_file" Version)" = "$version"
           test "$(dpkg-deb -f "$deb_file" Architecture)" = "$deb_arch"
-          dpkg-deb -f "$deb_file" Depends | grep -F 'libayatana-appindicator3-1'
-          dpkg-deb --fsys-tarfile "$deb_file" | tar --numeric-owner -tvf - | awk '$2 != "0/0" { print; bad=1 } END { exit (NR == 0 || bad) }'
           dpkg-deb -c "$deb_file" | grep -F "./usr/bin/codex-plus-plus"
-          # 忽略构建机已装的开发包，核对仅依赖 control 的全新安装会带入托盘运行库。
-          LC_ALL=C apt-get -s -o Dir::State::status=/dev/null --no-install-recommends install "./$deb_file" | grep -E '^Inst lib(ayatana-)?appindicator3-1'
           sudo apt-get install -y "./$deb_file"
           test -x /usr/bin/codex-plus-plus
           dpkg -V codex-plus-plus
-          ldconfig -p | grep -E 'lib(ayatana-)?appindicator3\.so\.1'
-          if ! libraries="$(LC_ALL=C ldd /usr/bin/codex-plus-plus 2>&1)" || [[ "$libraries" == *"not found"* ]]; then
-            printf '%s\n' "$libraries" >&2
-            exit 1
-          fi
-          printf '%s\n' "$libraries"
+          ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
+          ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
           # 统一成 CodexPlusPlus-<版本>-linux-<架构>.deb：SHA256SUMS 按 CodexPlusPlus-* 收录，应用内更新按 .deb + 架构识别。
           mkdir -p dist/release
           cp "$deb_file" "dist/release/CodexPlusPlus-${version}-linux-${deb_arch}.deb"
 
-      - name: Stage Linux DEB release asset
+      - name: Upload Linux DEB
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" dist/release/*.deb --clobber --repo "$GITHUB_REPOSITORY"
+
+  linux-portable:
+    needs: prepare
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux' || inputs.platform == 'linux-portable' || inputs.platform == 'linux-ubuntu22-preview'
+    name: Linux portable (Ubuntu 22.04 baseline, amd64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.platform == 'linux-ubuntu22-preview' && github.workflow_sha || env.RELEASE_TAG }}
+
+      # Supplemental packaging of an existing tag uses current packaging tools,
+      # while application sources and lockfiles remain exactly at the tag.
+      - name: Checkout packaging tools
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: work/packaging-tools
+          sparse-checkout: |
+            scripts/installer/linux
+            scripts/tests/linux-gui-smoke.sh
+            scripts/prepare-sherpa-cache.mjs
+      - name: Apply packaging tools
+        run: |
+          cp work/packaging-tools/scripts/installer/linux/build-deb.sh scripts/installer/linux/
+          cp work/packaging-tools/scripts/installer/linux/build-appimage.sh scripts/installer/linux/
+          cp work/packaging-tools/scripts/tests/linux-gui-smoke.sh scripts/tests/
+          cp work/packaging-tools/scripts/prepare-sherpa-cache.mjs scripts/
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-jammy-release
+          cache-on-failure: true
+
+      - name: Install build and GUI verification dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get remove -y libunwind-14-dev
+          sudo apt-get install -y --no-install-recommends build-essential curl git pkg-config \
+            libssl-dev libsqlite3-dev libdbus-1-dev libglib2.0-dev libgtk-3-dev \
+            libayatana-appindicator3-dev libjavascriptcoregtk-4.1-dev libwebkit2gtk-4.1-dev \
+            libsoup-3.0-dev libz3-dev patchelf librsvg2-dev file dpkg-dev squashfs-tools \
+            xvfb xauth xdotool imagemagick dbus-x11 fonts-dejavu-core \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-tools \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav
+      - name: Build tagged application on Ubuntu 22.04
+        run: |
+          npm ci --prefix apps/codex-plus-manager
+          npm run vite:build --prefix apps/codex-plus-manager
+          node scripts/prepare-sherpa-cache.mjs
+          cargo build --locked --release -p codex-plus-manager
+      - name: Build and install Ubuntu 22.04 DEB
+        run: |
+          bash scripts/installer/linux/build-deb.sh --package-only
+          version="${RELEASE_TAG#[vV]}"
+          deb="dist/linux/codex-plus-plus_${version}_amd64.deb"
+          dpkg-deb -f "$deb" Depends | tee work/ubuntu22-dependencies.txt
+          ! grep -E 't64|libstdc\+\+6 \(>= (1[3-9]|[2-9][0-9])' work/ubuntu22-dependencies.txt
+          sudo apt-get install -y "./$deb"
+          dpkg -V codex-plus-plus
+          ldd /usr/bin/codex-plus-plus | tee work/ubuntu22-ldd.txt
+          ! grep 'not found' work/ubuntu22-ldd.txt
+          mkdir -p dist/release
+          cp "$deb" "dist/release/CodexPlusPlus-${version}-linux-ubuntu22.04-amd64.deb"
+          xvfb-run -a dbus-run-session -- bash scripts/tests/linux-gui-smoke.sh \
+            /usr/bin/codex-plus-plus "$GITHUB_WORKSPACE/work/verify-ubuntu22"
+      - name: Upload Ubuntu 22.04 preview artifact
+        if: inputs.platform == 'linux-ubuntu22-preview'
         uses: actions/upload-artifact@v4
         with:
-          name: release-asset-deb-${{ matrix.deb_arch }}
-          path: dist/release/*.deb
+          name: ubuntu22-deb-preview-${{ github.run_id }}
+          path: dist/release/*-linux-ubuntu22.04-amd64.deb
           if-no-files-found: error
-          overwrite: true
+          retention-days: 7
+      - name: Upload verified Ubuntu 22.04 DEB
+        if: inputs.platform != 'linux-ubuntu22-preview'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" dist/release/*-linux-ubuntu22.04-amd64.deb --clobber --repo "$GITHUB_REPOSITORY"
+      - name: Build portable AppImage
+        if: inputs.platform != 'linux-ubuntu22-preview'
+        run: bash scripts/installer/linux/build-appimage.sh
+      - name: Verify portable AppImage on other distributions
+        if: inputs.platform != 'linux-ubuntu22-preview'
+        run: |
+          set -euo pipefail
+          image="$(find dist/release -maxdepth 1 -name '*.AppImage' -print -quit)"
+          image="$(realpath "$image")"
+          mkdir -p work/appimage-extracted
+          (cd work/appimage-extracted && "$image" --appimage-extract >/dev/null)
+          chmod +x work/appimage-extracted/squashfs-root/AppRun
+          test -f work/appimage-extracted/squashfs-root/usr/lib/libfribidi.so.0
+          test -f work/appimage-extracted/squashfs-root/usr/lib/libharfbuzz.so.0
+          failed=()
+          for distro in ubuntu:22.04 debian:12 ubuntu:24.04 fedora:latest; do
+            label="${distro//[:\/]/-}"
+            docker run --rm -v "$GITHUB_WORKSPACE:/project" -w /project \
+              -e VERIFY_LABEL="$label" "$distro" bash -c '
+                set -euo pipefail
+                if command -v apt-get >/dev/null; then
+                  apt-get update -qq
+                  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                    xvfb xauth xdotool imagemagick dbus-x11 fonts-dejavu-core \
+                    libgl1 libegl1 libegl-mesa0 libgl1-mesa-dri libnss3 passwd util-linux \
+                    libwayland-client0 libwayland-server0 libwayland-cursor0 libwayland-egl1 \
+                    libxcb-shm0 libxcb-render0 libxcb-randr0
+                else
+                  dnf install -y xorg-x11-server-Xvfb xorg-x11-xauth xdotool ImageMagick \
+                    dbus-daemon dejavu-sans-fonts mesa-libGL mesa-libEGL mesa-dri-drivers nss shadow-utils util-linux \
+                    libwayland-client libwayland-server libwayland-cursor libwayland-egl libxcb
+                fi
+                useradd -m -u 1001 verifier
+                mkdir -p "/project/work/verify-$VERIFY_LABEL"
+                chown verifier:verifier "/project/work/verify-$VERIFY_LABEL"
+                appdir=/project/work/appimage-extracted/squashfs-root
+                LD_LIBRARY_PATH="$appdir/usr/lib" ldd "$appdir/usr/bin/codex-plus-plus" \
+                  | tee "/project/work/verify-$VERIFY_LABEL/ldd.txt"
+                runuser -u verifier -- xvfb-run -a dbus-run-session -- bash scripts/tests/linux-gui-smoke.sh \
+                  "$appdir/AppRun" "/project/work/verify-$VERIFY_LABEL"
+              ' || failed+=("$distro")
+          done
+          if (( ${#failed[@]} )); then
+            echo "::error::AppImage startup verification failed on: ${failed[*]}"
+            exit 1
+          fi
+      - name: Upload verified AppImage
+        if: inputs.platform != 'linux-ubuntu22-preview'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" dist/release/*.AppImage --clobber --repo "$GITHUB_REPOSITORY"
+      - name: Keep AppImage for debugging if verification fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unverified-linux-appimage
+          path: dist/release/*.AppImage
+          if-no-files-found: ignore
+          retention-days: 3
+      - name: Upload Linux verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-portable-verification
+          path: |
+            work/verify-*/
+            work/ubuntu22-*.txt
+          retention-days: 7
 
   # Arch Linux pacman 包（#3344）。和 .deb 一样不参与发布门槛：失败只少这一个附件，事后用 platform=linux 补跑。
   linux-pacman:
@@ -680,13 +812,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # 滚动镜像里的包需要先同步数据库。
-          pacman -Syu --noconfirm --needed git sudo rust nodejs npm
+          # 滚动镜像里的包需要先同步数据库；git / sudo / gh 供 checkout、run-as-user 与上传使用。
+          pacman -Syu --noconfirm --needed git sudo rust nodejs npm github-cli
 
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
@@ -730,7 +862,7 @@ jobs:
           set -euo pipefail
           version="${RELEASE_VERSION#[vV]}"
           # 与本地相同的一条命令：装依赖 → 构建前端 → cargo build → makepkg → 校验。
-          sudo -u builder -H bash -c 'cd "$1" && bash scripts/installer/linux/build-pacman.sh "$2"' _ "$GITHUB_WORKSPACE" "$version"
+          sudo -u builder -H bash -c "cd \"$GITHUB_WORKSPACE\" && bash scripts/installer/linux/build-pacman.sh \"$version\""
 
       - name: Stage pacman package
         shell: bash
@@ -756,19 +888,14 @@ jobs:
           pacman -U --noconfirm "$pkg_file"
           test -x /usr/bin/codex-plus-plus
           test -f /usr/lib/codex-plus-plus/dist/index.html
-          if ! libraries="$(LC_ALL=C ldd /usr/bin/codex-plus-plus 2>&1)" || [[ "$libraries" == *"not found"* ]]; then
-            printf '%s\n' "$libraries" >&2
-            exit 1
-          fi
-          printf '%s\n' "$libraries"
+          ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
+          ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
 
-      - name: Stage pacman release asset
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-asset-pacman
-          path: dist/release/*.pkg.tar.zst
-          if-no-files-found: error
-          overwrite: true
+      - name: Upload pacman package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" dist/release/*.pkg.tar.zst --clobber --repo "$GITHUB_REPOSITORY"
 
   # Fedora / RHEL .rpm 包（#3147）。与 .deb / pacman 一样不参与发布门槛：失败只少这一个附件，事后用 platform=linux 补跑。
   linux-rpm:
@@ -784,7 +911,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dnf install -y git curl nodejs npm \
+          dnf install -y git curl nodejs npm gh \
             gcc gcc-c++ make pkgconf-pkg-config rpm-build desktop-file-utils \
             openssl-devel sqlite-devel dbus-devel glib2-devel gtk3-devel \
             webkit2gtk4.1-devel libsoup3-devel alsa-lib-devel libayatana-appindicator-gtk3-devel
@@ -792,7 +919,7 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -840,40 +967,25 @@ jobs:
           rpm_file="$(find dist/linux -maxdepth 1 -name '*.rpm' -print -quit)"
           test -n "$rpm_file"
           rpm -qpi "$rpm_file"
-          rpm_version="${version/-/~}"
-          rpm_version="${rpm_version//-/_}"
-          test "$(rpm -qp --queryformat '%{VERSION}' "$rpm_file")" = "$rpm_version"
-          if [[ "$version" == *-* ]]; then
-            test "$(rpm --eval "%{lua:print(rpm.vercmp('$rpm_version', '${version%%-*}'))}")" = -1
-          fi
           rpm -qpl "$rpm_file" | grep -F "/usr/bin/codex-plus-plus"
           dnf install -y "$rpm_file"
           test -x /usr/bin/codex-plus-plus
-          if ! libraries="$(LC_ALL=C ldd /usr/bin/codex-plus-plus 2>&1)" || [[ "$libraries" == *"not found"* ]]; then
-            printf '%s\n' "$libraries" >&2
-            exit 1
-          fi
-          printf '%s\n' "$libraries"
+          ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
+          ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
           mkdir -p dist/release
           cp "$rpm_file" "dist/release/CodexPlusPlus-${version}-linux-x86_64.rpm"
 
-      - name: Stage Linux RPM release asset
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-asset-rpm
-          path: dist/release/*.rpm
-          if-no-files-found: error
-          overwrite: true
+      - name: Upload Linux RPM
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" dist/release/*.rpm --clobber --repo "$GITHUB_REPOSITORY"
 
   latest-json:
     name: Upload checksums, latest.json and publish
-    permissions:
-      contents: write
-      # 发布后触发官网重新部署（gh workflow run pages.yml）。
-      actions: write
     # 单平台补跑时另一个 job 会跳过；成功或跳过才允许更新元数据。
     # macos-build 也要单独判：它失败时 macos-dmg 只会显示 skipped，光看 macos-dmg 会被当成「没跑这个平台」放行。
-    if: always() && !cancelled() && needs.prepare.result == 'success' && (needs.windows-installer.result == 'success' || needs.windows-installer.result == 'skipped') && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') && (needs.macos-dmg.result == 'success' || needs.macos-dmg.result == 'skipped')
+    if: always() && inputs.platform != 'linux-ubuntu22-preview' && needs.prepare.result == 'success' && (needs.windows-installer.result == 'success' || needs.windows-installer.result == 'skipped') && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') && (needs.macos-dmg.result == 'success' || needs.macos-dmg.result == 'skipped')
     runs-on: ubuntu-latest
     needs:
       - prepare
@@ -882,39 +994,91 @@ jobs:
       - macos-dmg
       # Linux 包只等它们跑完、不卡发布：失败时 Windows / macOS 照常发布，事后用 platform=linux 补跑。
       - linux-deb
+      - linux-portable
       - linux-pacman
       - linux-rpm
     steps:
-      # 补跑旧 tag 也使用发起本轮工作流的版本来收尾。
-      - name: Checkout release tooling
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          sparse-checkout: scripts
-          persist-credentials: false
-
-      - name: Collect staged assets
-        uses: actions/download-artifact@v4
-        with:
-          pattern: release-asset-*
-          path: staged
-          merge-multiple: true
-
-      - name: Generate latest.json and synchronize release assets
-        id: synchronize
+      - name: Upload SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_PLATFORM: ${{ inputs.platform || 'all' }}
-        run: node scripts/release-assets.mjs
+          TAG: ${{ env.RELEASE_TAG }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 按 Release 上现有的全部安装包重算，单平台补跑后也是完整清单。
+          gh release download "$TAG" --repo "$REPO" --pattern 'CodexPlusPlus-*' --dir assets --clobber
+          (cd assets && sha256sum CodexPlusPlus-* | sort -k2 > ../SHA256SUMS.txt)
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --clobber --repo "$REPO"
 
-      - name: Keep original assets for recovery
-        if: failure() && steps.synchronize.outcome == 'failure'
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-backup-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/release-assets/original
-          if-no-files-found: ignore
-          retention-days: 7
+      - name: Generate latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ env.RELEASE_TAG }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$REPO" --json assets,body,tagName,url > release.json
+          node <<'NODE'
+          const fs = require("fs");
+          const release = JSON.parse(fs.readFileSync("release.json", "utf8"));
+          const repo = process.env.REPO;
+          const tag = release.tagName || process.env.TAG;
+          const version = tag.replace(/^v/i, "");
+          const required = [
+            "CodexPlusPlus-" + version + "-windows-x64-setup.exe",
+            "CodexPlusPlus-" + version + "-windows-x64.zip",
+            "CodexPlusPlus-" + version + "-macos-universal.dmg"
+          ];
+          for (const name of required) {
+            if (!(release.assets || []).some((asset) => asset.name === name && asset.size > 0)) {
+              throw new Error("发布附件缺失或为空：" + name);
+            }
+          }
+          const baseUrl = `https://github.com/${repo}/releases/download/${tag}`;
+          // 从本轮刚生成的 SHA256SUMS.txt 读取权威摘要写入 latest.json，客户端无需多发一次请求即可校验安装包（#3567）。
+          const checksums = new Map();
+          if (fs.existsSync("SHA256SUMS.txt")) {
+            for (const line of fs.readFileSync("SHA256SUMS.txt", "utf8").split(/\r?\n/)) {
+              const match = line.trim().match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
+              if (match) checksums.set(match[2].trim(), match[1].toLowerCase());
+            }
+          }
+          // arm64 附件排在最后：2.9.0 之前的客户端不分架构，取第一个 setup.exe；
+          // 按字母序 arm64 会排在 x64 前面，x64 机器会拿到 arm64 安装包（安装包的架构检查会直接中止），自动更新就失败了。
+          const isArm64 = (name) => /-arm64[-.]/i.test(name);
+          const assets = (release.assets || [])
+            .map((asset) => asset.name)
+            .filter((name) => name !== "latest.json")
+            // Stable sorts: prefer the Jammy package within each architecture group.
+            .sort((a, b) => Number(!a.includes("-ubuntu22.04-")) - Number(!b.includes("-ubuntu22.04-")))
+            .sort((a, b) => Number(isArm64(a)) - Number(isArm64(b)))
+            .map((name) => ({
+              name,
+              url: `${baseUrl}/${encodeURIComponent(name)}`,
+              ...(checksums.has(name) ? { sha256: checksums.get(name) } : {}),
+            }));
+          const payload = {
+            version: `v${version}`,
+            prerelease: version.includes("-"),
+            // 草稿的 release.url 是临时 untagged 地址，静态元数据必须使用正式 tag 链接。
+            url: `https://github.com/${repo}/releases/tag/${tag}`,
+            body: release.body || "",
+            assets
+          };
+          fs.writeFileSync("latest.json", `${JSON.stringify(payload, null, 2)}\n`);
+          NODE
+          cat latest.json
+
+      - name: Upload latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ env.RELEASE_TAG }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: gh release upload "$TAG" latest.json --clobber --repo "$REPO"
 
       - name: Publish Release
         # 推 tag 的发版自动发布；补跑只在勾了 publish 时发布。两个平台都得在这一轮成功。

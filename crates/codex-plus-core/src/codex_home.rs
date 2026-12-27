@@ -5,7 +5,18 @@ use std::sync::{Mutex, OnceLock};
 static LOGGED_EXPLICIT_CODEX_HOME_PATHS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 pub fn default_codex_home_dir() -> PathBuf {
-    let Some(path) = std::env::var_os("CODEX_HOME").map(PathBuf::from) else {
+    let configured_home = || {
+        crate::settings::SettingsStore::default()
+            .load()
+            .ok()
+            .map(|settings| PathBuf::from(settings.codex_home_path))
+            .filter(|path| path.is_absolute() && path.is_dir())
+    };
+    let Some(path) = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .filter(|path| codex_home_env_dir_is_explicit(path))
+        .or_else(configured_home)
+    else {
         return default_user_codex_home_dir();
     };
     if !codex_home_env_dir_is_explicit(&path) {

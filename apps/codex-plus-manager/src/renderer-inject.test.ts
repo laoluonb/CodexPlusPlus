@@ -1023,7 +1023,7 @@ describe("renderer injection header compatibility", () => {
     `)(document, NavNode, events, plugin);
     for (const id of ["provider", "remote", "weixin"]) rail.appendChild(Object.assign(new NavNode(), { id: `codex-plus-rail-${id}` }));
     api.install();
-    const ids = ["nav", "tasks", "extensions", "sponsor"].map((id) => `codex-plus-rail-${id}`);
+    const ids = ["nav", "tasks", "extensions"].map((id) => `codex-plus-rail-${id}`);
     assert.deepEqual([...entries.keys()], ids);
     assert.deepEqual(events, ["peek", "extensions"]);
     const click = (node: NavNode) => node.child!.click!({ preventDefault() {}, stopPropagation() {} });
@@ -1036,9 +1036,9 @@ describe("renderer injection header compatibility", () => {
       click(entry);
     }
     assert.ok(entries.get(ids[2])!.child!.innerHTML.includes(api.icon));
-    assert.deepEqual(events.slice(2), ["home", "tasks", "extensions", "sponsor"]);
+    assert.deepEqual(events.slice(2), ["home", "tasks", "extensions"]);
     // panel-layout.test.ts 用替身验证选中态矩阵，这里让真实折叠页定义和实际装上的按钮对上。
-    for (const [entry, index] of Object.entries({ provider: 0, remote: 0, weixin: 0, sponsor: 3 })) {
+    for (const [entry, index] of Object.entries({ provider: 0, remote: 0, weixin: 0 })) {
       api.active(true, entry);
       assert.deepEqual(ids.filter((id) => entries.get(id)!.child!.getAttribute("aria-current") === "page"), [ids[index]]);
     }
@@ -1525,7 +1525,7 @@ let codexPlusPackageInstalling = "";
 ${segment(renderer, "  function parseCodexVersionParts(", "  function codexPluginUnlockStrategy(")}
 const codexPlusUiIsEnglish = () => false, codexPlusUiWantsTranslation = () => false, codexPlusResolveText = (value) => value?.zh || value || "";
 ${segment(renderer, "  function userScriptStatusLabel(", "  async function uninstallUserScript(")}
-${segment(renderer, "  function codexPlusExtensionsEntries()", "  const codexPlusAdsUrl =")}
+${segment(renderer, "  function codexPlusExtensionsEntries()", "  function selectCodexPlusTab(tab)")}
 ${segment(renderer, "  let codexPlusExtensionsDetailTab =", "  // 拓展页的「社区 / 我发布的 / dsh 插件」")}
 ${sources}
 return {
@@ -2334,53 +2334,10 @@ return { refresh: refreshCodexPlusExtensionsView, selection: () => codexPlusExte
     assert.deepEqual(requested, ["[data-codex-plus-page-nav-body]", "[data-codex-plus-extensions-detail]"]);
   });
 
-  it("preserves sponsor logos, destinations and highlights in the native recommendation list", async () => {
-    const logo = await readFile(new URL("../../../docs/images/sponsor-runapi.png", import.meta.url));
-    const image = `data:image/png;base64,${logo.toString("base64")}`;
-    const runtime = new Function(`${escapeSource(renderer)}\n${segment(renderer, "var codexPlusProviderEditing = (", "// 结束 codexPlusProviderEditing")}\n${segment(renderer, "  const codexPlusAdsUrl =", "  function cacheBustCodexPlusAdUrl(")}
-return {
-  render: renderCodexPlusAds,
-  set(payload, loaded = true) { codexPlusAds = normalizeCodexPlusAds(payload); codexPlusAdsLoaded = loaded; return codexPlusAds; }
-};`)() as { render: () => string; set: (payload: unknown, loaded?: boolean) => Array<Record<string, unknown>> };
-    const ad = { id: "runapi", type: "sponsor", title: "RunAPI｜套餐", description: "原始 <描述>", url: "https://example.test/partner?plan=pro&source=codex", image, highlights: ['原始 "优惠" & 说明', "保留第二条亮点"] };
-    const normalized = runtime.set({ ads: [ad, { ...ad, id: "normal", type: "normal" }, { ...ad, id: "expired", expires_at: "2000-01-01" }] });
-    assert.equal(normalized.length, 1);
-    assert.equal(normalized[0].image, image);
-    assert.equal(normalized[0].url, ad.url);
-    assert.deepEqual(normalized[0].highlights, ad.highlights);
-    const html = runtime.render();
-    assert.ok(html.includes(`src="${image}"`));
-    assert.ok(html.includes('data-codex-plus-ad-url="https://example.test/partner?plan=pro&amp;source=codex"'));
-    assert.ok(html.includes('href="https://example.test/partner?plan=pro&amp;source=codex"'));
-    assert.ok(html.includes("原始 &lt;描述&gt;"));
-    assert.ok(html.includes("原始 &quot;优惠&quot; &amp; 说明"));
-    assert.doesNotMatch(html, /codex-plus-ad-icon-fallback|<描述>/);
-    runtime.set({ ads: [ad] }, false);
-    assert.match(runtime.render(), /推荐内容加载中…/);
-    runtime.set({ ads: [] });
-    assert.match(runtime.render(), /暂无推荐内容。/);
-  });
-
-  it("drops sponsor destinations that are not http(s)", async () => {
-    const runtime = new Function(`${escapeSource(renderer)}\n${segment(renderer, "var codexPlusProviderEditing = (", "// 结束 codexPlusProviderEditing")}\n${segment(renderer, "  const codexPlusAdsUrl =", "  function cacheBustCodexPlusAdUrl(")}
-return {
-  render: renderCodexPlusAds,
-  set(payload, loaded = true) { codexPlusAds = normalizeCodexPlusAds(payload); codexPlusAdsLoaded = loaded; return codexPlusAds; }
-};`)() as { render: () => string; set: (payload: unknown, loaded?: boolean) => Array<Record<string, unknown>> };
-    const base = { type: "sponsor", title: "赞助商", description: "推荐内容" };
-    const normalized = runtime.set({
-      ads: [
-        { ...base, id: "ok", url: "https://example.test/partner" },
-        { ...base, id: "javascript", url: " javascript:alert(document.domain)" },
-        { ...base, id: "data", url: "data:text/html,<script>alert(1)</script>" },
-        { ...base, id: "file", url: "file:///etc/passwd" },
-        { ...base, id: "scheme-relative", url: "//example.test/partner" },
-      ],
-    });
-    assert.deepEqual(normalized.map((ad) => ad.id), ["ok"]);
-    const html = runtime.render();
-    assert.ok(html.includes('data-codex-plus-ad-url="https://example.test/partner"'));
-    assert.doesNotMatch(html, /javascript:|data:text\/html|file:\/\/|scheme-relative/);
+  it("keeps remote advertising requests and recommendation panels disabled", async () => {
+    assert.doesNotMatch(renderer, /directFetchCodexPlusAds|fetchCodexPlusAds|renderCodexPlusAds|ads\.codexpp\.cc/);
+    assert.doesNotMatch(renderer, /data-codex-plus-panel="sponsor"/);
+    assert.doesNotMatch(renderer, /label: "推荐内容"/);
   });
 });
 

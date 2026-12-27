@@ -13,7 +13,7 @@ import {
   extensionStateForHost,
   type ExtensionHost,
 } from "./extension-host-model.ts";
-import { defaultMarketSort, parseMarketTime, sortMarketScripts } from "./script-market-model.ts";
+import { defaultMarketSort, marketEmptyState, parseMarketTime, sortMarketScripts } from "./script-market-model.ts";
 import { installedExtensions, extensionImages } from "./extension-ecosystem-model.ts";
 import { matchesManagementQuery } from "./management-model.ts";
 import { readAppSource } from "./app-source.test-helper.ts";
@@ -202,7 +202,7 @@ function extensionHarness() {
     useMemo: (compute: () => unknown) => compute(),
     useEffect: () => undefined,
     claudeParts, extensionEnabledForHost, extensionHostForTool, extensionsForHost, extensionStateForHost, matchesManagementQuery,
-    defaultMarketSort, parseMarketTime, sortMarketScripts, installedExtensions, extensionImages,
+    defaultMarketSort, marketEmptyState, parseMarketTime, sortMarketScripts, installedExtensions, extensionImages,
     githubAvatar: (repo: string) => repo,
     formatMarketUpdatedAt: (value: string) => value,
   });
@@ -376,6 +376,24 @@ test("切换回 Codex 保留原市场和本地列表，包括只声明旧能力�
   nodes = elements(h.render("UserScriptsScreen", { ...props, host: "codex" }));
   assert.ok(nodes.some((node) => node.type === "BuiltinExtensionsSummary"));
   assert.equal(nodes.some((node) => node.type === "CommunityExtensionsPanel"), false, "返回 Codex 保留原先本地页签");
+});
+
+test("精选市场完成空响应或调用失败后结束加载，并可直接重试", () => {
+  const h = extensionHarness();
+  const props = extensionScreenProps(h, "codex");
+  const section = (overrides: object) => {
+    const nodes = elements(h.render("UserScriptsScreen", { ...props, ...overrides }));
+    return { nodes, notice: nodes.find((node) => node.props.className === "community-ext-notice") };
+  };
+  assert.equal(section({ market: null, marketError: "" }).notice, undefined);
+  const empty = section({ market: { status: "ok", market: { scripts: [], packages: [] } }, marketError: "" });
+  assert.ok(empty.notice);
+  const failed = section({ market: null, marketError: "connection timed out" });
+  assert.match(elementText(failed.notice!), /connection timed out/);
+  const retry = failed.nodes.find((node) => node.type === "button" && elementText(node) === "刷新列表");
+  assert.ok(retry);
+  retry.props.onClick();
+  assert.deepEqual(h.calls, [["refreshScriptMarket", false, true]]);
 });
 
 test("总开关读取和写入当前宿主，不复用另一个宿主的设置", () => {

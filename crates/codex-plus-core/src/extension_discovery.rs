@@ -1794,14 +1794,11 @@ fn unpack_extension(bytes: &[u8], dest: &Path) -> anyhow::Result<String> {
             bail!("拓展包超过 {PACKAGE_MAX_FILES} 个文件");
         }
         if relative.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
-            || relative.to_string_lossy().contains(':')
-        {
+            || relative.to_string_lossy().contains(':') {
             bail!("拓展包包含不支持的路径");
         }
         let target = dest.join(relative);
-        if target.try_exists()? {
-            bail!("拓展包包含重复文件");
-        }
+        if target.try_exists()? { bail!("拓展包包含重复文件"); }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1823,8 +1820,7 @@ fn unpack_extension(bytes: &[u8], dest: &Path) -> anyhow::Result<String> {
     }
     let raw: Value = serde_json::from_slice(&std::fs::read(dest.join(EXTENSION_MANIFEST_FILE))?)
         .with_context(|| format!("{EXTENSION_MANIFEST_FILE} 不是合法的 JSON"))?;
-    let id = raw.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-    Ok(id)
+    Ok(raw.get("id").and_then(Value::as_str).unwrap_or("").to_owned())
 }
 
 /// 用拓展加载器校验暂存的包（`staging/user/<id>/`），返回它的清单。

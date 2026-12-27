@@ -345,10 +345,10 @@ fn macos_packager_builds_one_visible_native_gui_with_legacy_update_shim() {
     assert!(script.contains("BINARY_DIR=\"${BINARY_DIR:-$ROOT/target/release}\""));
     assert!(script.contains("CodexPlusPlus-${VERSION}-macos-${ARCH}.dmg"));
     assert!(script.contains(
-        "create_app \"Codex++\" \"CodexPlusPlus\" \"$BINARY_DIR/codex-plus-plus\" \"com.bigpizzav3.codexplusplus\" \"false\""
+        "create_app \"Codex++\" \"CodexPlusPlus\" \"$BINARY_DIR/codex-plus-plus\" \"com.laoluonb.codexplusplus\" \"false\""
     ));
     assert!(script.contains(
-        "create_app \"Codex++ 管理工具\" \"CodexPlusPlusManager\" \"$BINARY_DIR/codex-plus-legacy-shim\" \"com.bigpizzav3.codexplusplus.manager\" \"true\""
+        "create_app \"Codex++ 管理工具\" \"CodexPlusPlusManager\" \"$BINARY_DIR/codex-plus-legacy-shim\" \"com.laoluonb.codexplusplus.manager\" \"true\""
     ));
     assert!(script.contains("printf '%s\\n' \"Codex++ 管理工具.app\" > \"$STAGE/.hidden\""));
     assert!(script.contains("chflags hidden \"$STAGE/Codex++ 管理工具.app\""));
@@ -381,7 +381,8 @@ fn github_release_workflow_builds_one_universal_macos_dmg() {
 
     // 发布产物仍是单个通用包，不应恢复分架构安装包。
     assert!(!workflow.contains("matrix.arch"));
-    assert!(!workflow.contains("macos-15-intel"));
+    // Build runners can differ; both target binaries still feed one universal DMG.
+    assert!(workflow.contains("runs-on: macos-15-intel"));
 }
 
 #[test]
@@ -426,6 +427,9 @@ fn relay_settings_keeps_profile_config_and_auth_files_isolated() {
     assert!(app_tsx.contains("const createNewAggregateProfile = (mode: AggregateMode)"));
     assert!(app_tsx.contains("onClick={() => createNewAggregateProfile("));
     assert!(app_tsx.contains("再创建聚合供应商"));
+    assert!(app_tsx.contains("setNewProfileDraft(draft);"));
+    assert!(app_tsx.contains("const detailProfile = newProfileDraft ||"));
+    assert!(app_tsx.contains("profile={detailProfile}"));
     assert!(editing_ts.contains(
         "buildRelayConfigToml(profile, { includeBearerToken: !profile.noAuth, requiresOpenAiAuth: false })"
     ));
@@ -525,6 +529,21 @@ fn relay_preview_deduplicates_root_keys_when_merging_common_config() {
     assert!(app_tsx.contains("dedupeTomlRootLines"));
     assert!(app_tsx.contains("rootSeen.add(key)"));
     assert!(app_tsx.contains("joinTomlSectionsRootFirst"));
+}
+
+#[test]
+fn provider_presets_keep_ugqai_and_remove_old_sponsors() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let presets = manifest_dir.parent().unwrap().join("src/presets.ts");
+    let presets = std::fs::read_to_string(&presets).expect("read manager presets.ts");
+
+    assert!(presets.contains("id: \"ugqai\""));
+    assert!(presets.contains("name: \"UGQai\""));
+    assert!(presets.contains("category: \"aggregator\""));
+    assert!(presets.contains("baseUrl: \"https://ugq.ai/v1\""));
+    for id in ["runapi", "jojocode", "apikey-fun", "ccccccapi", "tokenmy"] {
+        assert!(!presets.contains(&format!("id: \"{id}\"")));
+    }
 }
 
 #[test]

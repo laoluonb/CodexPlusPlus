@@ -212,10 +212,11 @@ verify_app() {
 }
 
 prepare_icon
-create_app "Codex++" "CodexPlusPlus" "$BINARY_DIR/codex-plus-plus" "com.bigpizzav3.codexplusplus" "false"
+prepare_background
+create_app "Codex++" "CodexPlusPlus" "$BINARY_DIR/codex-plus-plus" "com.laoluonb.codexplusplus" "false"
 # 旧版 1.7.x 更新器要求第二个 manager bundle。它使用独立的小型兼容壳，
 # 启动后立即退出；新版启动主 app 后会把这个壳归档到 legacy-migrations。
-create_app "Codex++ 管理工具" "CodexPlusPlusManager" "$BINARY_DIR/codex-plus-legacy-shim" "com.bigpizzav3.codexplusplus.manager" "true"
+create_app "Codex++ 管理工具" "CodexPlusPlusManager" "$BINARY_DIR/codex-plus-legacy-shim" "com.laoluonb.codexplusplus.manager" "true"
 
 sign_app "$STAGE/Codex++.app"
 sign_app "$STAGE/Codex++ 管理工具.app"
@@ -240,24 +241,25 @@ cleanup_dmg_work_dir() {
 
 trap cleanup_dmg_work_dir EXIT
 
-# 直接生成默认双图标 UDZO 压缩镜像（不附加背景图，也不经由 Finder AppleScript 挂载写 .DS_Store）。
-DMG_CREATED=false
-for attempt in 1 2 3 4 5; do
-  if hdiutil create -volname "Codex++" -srcfolder "$STAGE" -ov -format UDZO "$DMG_WORK_PATH"; then
-    DMG_CREATED=true
-    break
-  fi
+create_dmg_work_image() {
+  local attempt
 
-  rm -f "$DMG_WORK_PATH"
-  if [ "$attempt" -lt 5 ]; then
-    sleep "$((attempt * 2))"
-  fi
-done
+  for attempt in 1 2 3 4 5; do
+    rm -f "$DMG_WORK_PATH"
+    if hdiutil create -volname "Codex++" -srcfolder "$STAGE" -ov -format UDRW "$DMG_WORK_PATH"; then
+      return 0
+    fi
 
-if [ "$DMG_CREATED" != true ]; then
-  echo "error: failed to create DMG after 5 attempts" >&2
-  exit 1
-fi
+    if [ "$attempt" -lt 5 ]; then
+      sleep "$((attempt * 2))"
+    fi
+  done
+
+  echo "error: failed to create writable DMG after 5 attempts" >&2
+  return 1
+}
+
+create_dmg_work_image
 
 # Wait briefly for a nonempty output before moving into place and signing.
 for attempt in 1 2 3 4 5; do

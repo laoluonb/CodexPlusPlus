@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { readFile } from "node:fs/promises";
@@ -281,10 +282,62 @@ describe("dream skin theme helpers", () => {
     }
     assert.match(renderer, /data-ds-part/);
     assert.match(renderer, /MutationObserver/);
-    for (const token of ["_MainContentTopFade_", "_ComposerLayoutBody_", 'data-markdown-table="true"', "_StickyActionBar_"]) assert.ok(css.includes(token), token);
-    assert.match(css, /_Toolbar_[^{]*> \*\s*\{/);
-    assert.match(css, /data-composer-home-utility-bar-position="above"[^{]*\{[^}]*box-sizing:\s*border-box/);
-    assert.match(css, /data-ds-part="home"[^{]*\{[^}]*overflow:\s*hidden\s*!important/);
+    for (const token of ["_MainContentTopFade_", "_ComposerLayoutBody_", 'data-markdown-table="true"']) assert.ok(css.includes(token), token);
+  });
+
+  it("uses the current shared selector contract without requiring a visible sidebar", async () => {
+    const renderer = await readFile(
+      new URL("../../../assets/inject/upstream/dream-skin/windows/renderer-inject.js", import.meta.url),
+      "utf8",
+    );
+    const compatibility = await readFile(
+      new URL("../../../assets/inject/dream-skin-runtime.js", import.meta.url),
+      "utf8",
+    );
+    const assets = await readFile(
+      new URL("../../../crates/codex-plus-core/src/assets.rs", import.meta.url),
+      "utf8",
+    );
+
+    assert.match(renderer, /codex-dream-skin-selectors\/1/);
+    assert.match(renderer, /data-app-shell-main-surface/);
+    assert.match(renderer, /_MainContentSurface_/);
+    assert.match(renderer, /data-ds-part/);
+    assert.match(renderer, /MutationObserver/);
+    assert.match(compatibility, /main\[class\*="_MainContentSurface_"\]/);
+    // 适配层先按属性找主内容区（与上游 shell-main 契约一致），类名只做兜底（#2893）。
+    const ensureMain = compatibility.match(/function ensureDreamSkinMainSurface\(\) \{[^]*?\n  \}/)?.[0] ?? "";
+    assert.ok(
+      ensureMain.indexOf("main[data-app-shell-main-surface]") > -1
+        && ensureMain.indexOf("main[data-app-shell-main-surface]") < ensureMain.indexOf("_MainContentSurface_"),
+      "先认 data-app-shell-main-surface，再认类名",
+    );
+    assert.match(compatibility, /shellMain\.classList\.add\("main-surface"\)/);
+    assert.match(compatibility, /data-codex-plus-dream-skin-main-surface/);
+    assert.match(compatibility, /clearDreamSkinMainSurfaceCompatibility\(\)/);
+    assert.match(assets, /DREAM_SKIN_RENDERER_REVISION: &str = "29-dream-skin-1.5.21-local-video"/);
+    assert.match(assets, /DREAM_SKIN_COMMUNITY_COMPAT_CSS/);
+    assert.match(assets, /format!\("\{compiled\}\\n\{DREAM_SKIN_COMMUNITY_COMPAT_CSS\}"\)/);
+  });
+
+  it("preserves the official 1.5.21 stylesheet and current renderer selectors", async () => {
+    const renderer = await readFile(
+      new URL("../../../assets/inject/upstream/dream-skin/windows/renderer-inject.js", import.meta.url),
+      "utf8",
+    );
+    const css = await readFile(
+      new URL("../../../assets/inject/upstream/dream-skin/windows/dream-skin.css", import.meta.url),
+      "utf8",
+    );
+
+    assert.match(renderer, /_ComposerLayoutRoot_/);
+    assert.match(renderer, /data-local-conversation-final-assistant/);
+    assert.match(renderer, /data-local-conversation-user-anchor/);
+    assert.match(css, /_MainContentTopFade_/);
+    assert.match(css, /_ComposerLayoutBody_/);
+    assert.match(css, /data-markdown-table="true"/);
+    assert.equal(createHash("sha256").update(css.replace(/\r\n/g, "\n")).digest("hex"),
+      "6cd518f4f4a2a17ccb7f4bfcf03ecf73fb3f74e9d8f3c9788751aba06f46c828");
   });
 
   it("renders platform-specific editor controls and keeps the rescue page credits", async () => {

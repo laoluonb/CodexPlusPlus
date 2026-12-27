@@ -40,6 +40,7 @@ function harness(overview: Record<string, unknown>) {
   class Element {}
   const context = vm.createContext({
     Element,
+    window: { addEventListener() {}, removeEventListener() {} },
     CSS: { escape: (value: string) => value },
     FileReader: class {},
     codexPlusDreamSkinPlatform: "macos",

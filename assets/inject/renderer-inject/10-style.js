@@ -3000,7 +3000,7 @@
       }
       .codex-plus-discovery .codex-plus-ad-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 32px; }
       /*
-       * 推荐内容页（renderCodexPlusAds），照管理器首页的推荐区：「精选推荐」置顶大卡片（一条时左图右文），
+       * 旧推荐内容页，照管理器首页的推荐区：「精选推荐」置顶大卡片（一条时左图右文），
        * 「更多赞助商」两列小卡片。尺寸照管理器，颜色、圆角取 Codex 的令牌，浅色主题跟着变。
        */
       .codex-plus-sponsor-page { max-width: 1040px; }

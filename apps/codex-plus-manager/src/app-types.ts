@@ -69,6 +69,8 @@ export type MultiLaunchInstancesResult = CommandResult<{
 
 /** 顶层的 `codexAppWhaleBalance*` 是大肥鱼（Agent 桌宠类型之一）的余额配置。 */
 export type BackendSettings = WhaleBalanceSettings & {
+  codexHomePath: string;
+  workspacesPath: string;
   revision?: string;
   sessionSourceRules?: SessionSourceRule[];
   sessionRetentionPolicies?: SessionRetentionPolicy[];
@@ -1068,7 +1070,6 @@ export type Actions = {
   importMagpieProviders: (ids: string[]) => Promise<boolean>;
   refreshLiveContextEntries: () => Promise<LiveContextEntriesResult | null>;
   syncLiveContextEntries: (settings: BackendSettings, silent?: boolean) => Promise<LiveContextEntriesResult | null>;
-  refreshAds: () => Promise<void>;
   refreshScriptMarket: (silent?: boolean, force?: boolean) => Promise<void>;
   refreshUserScriptInventory: () => Promise<SettingsResult | null>;
   reloadUserScripts: () => Promise<void>;

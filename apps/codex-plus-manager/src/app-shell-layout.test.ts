@@ -647,6 +647,17 @@ test("服务设置与请求避震由本地服务页共用，直连高级页不�
   assert.match(functionSource("RelayEnvironmentScreen"), /checks\.filter\(\(check\) => !check\.passed\)/);
 });
 
+test("首页保留状态和常用入口，fork 不恢复推广和远程广告请求", () => {
+  const app = functionSource("App");
+  const home = functionSource("HomeScreen");
+  assert.equal((text.match(/<HomeScreen\b/g) ?? []).length, 1);
+  assert.match(home, /className="home-agent-grid"/);
+
+  assert.doesNotMatch(text, /refreshAds|load_ads|sponsorHintClosed|SponsorBoard|FloatingSponsor/);
+  assert.doesNotMatch(home, /home-hero|home-sponsor|精选推荐|更多赞助商/);
+  assert.doesNotMatch(home, /refreshAds|load_ads/);
+});
+
 test("启动轮询和普通概览共用快照版本，旧读取晚到不覆盖运行态，随后退出提示一次", async () => {
   let last = "";
   let status = "running";
@@ -810,37 +821,6 @@ test("今日用量首读失败可重试，后续刷新失败保留上次成功�
   assert.match(usage().error, /读取中断/);
   assert.equal(usage().summary.totals.calls, 11);
   assert.equal(usage().updatedAt, updated.updatedAt);
-});
-
-test("首页先状态与概览、后赞助；置顶去重、排除过期、其余赞助商全部可点", () => {
-  const ui = gatewayUI();
-  const opened: string[] = [];
-  const nav: unknown[] = [];
-  const ad = (title: string) => ({ type: "sponsor", title, url: `https://example.test/${title}`, highlights: [] });
-  const expired = { ...ad("expired"), expires_at: "2000-01-01" };
-  const ads = [ad("top/?from=list"), expired, { ...ad("regular"), type: "other" }, ...["a", "b", "c", "d"].map(ad)];
-  const render = (topAds: Props[]) => ui.mount(ui.HomeScreen, { tools, ads: { topAds, ads }, onOpenAgent: (...args: any[]) => nav.push(args),
-    actions: { openExternalUrl: (url: string) => opened.push(url) } })();
-  const tree = render([ad("top"), expired]);
-  assert.deepEqual(views(tree.props.children).filter(({ props }) => ["状态", "今日", "精选推荐", "更多赞助商"].includes(props.title)).map(({ props }) => props.title), ["状态", "今日", "精选推荐", "更多赞助商"]);
-  assert.match(words(find(tree, (p) => p.title === "精选推荐").props.aside), /赞助商推荐/);
-  assert.equal(byClass(tree, "home-agent-card").length, 2);
-  assert.equal(byClass(tree, "home-heroes")[0].props["data-single"], true);
-  assert.equal(byClass(render([ad("x"), ad("y")]), "home-heroes")[0].props.style["--hero-cols"], 2);
-  assert.equal(byClass(render([]), "home-hero").length, 0);
-  for (const link of [...byClass(tree, "home-hero"), ...byClass(tree, "home-sponsor")]) {
-    assert.equal(link.type, "div");
-    assert.equal(link.props.role, "link");
-    link.props.onClick();
-  }
-  assert.deepEqual(opened, ["top", "a", "b", "c", "d"].map((name) => ad(name).url));
-  const links = byClass(tree, "home-agent-link");
-  for (const label of ["连接与供应商", "万物皆拓展"]) links.find((node) => words(node).startsWith(label))!.props.onClick();
-  assert.deepEqual(nav, [["codex", "relay"], ["codex", "userScripts"]]);
-  assert.ok(links.some((node) => words(node).includes("未接入")));
-  assert.equal(prop("HomeScreen", "ads"), "ads");
-  assert.equal(mounts.filter((tag) => tag.attributes.properties.some((attr) => ts.isJsxAttribute(attr) && attr.name.getText() === "ads")).length, 1);
-  assert.match(entry.getText(), /route === "home" \? \(\s*<HomeScreen/);
 });
 
 test("齿轮打开通用；深链到日志或诊断只选中对应分类，其他页面不读日志", () => {

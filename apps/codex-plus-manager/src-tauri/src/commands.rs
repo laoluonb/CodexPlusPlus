@@ -4959,7 +4959,7 @@ fn recover_stopping_status(
 
 fn stop_failure_message(error: &RestartStopError) -> String {
     match error {
-        RestartStopError::Codex(error) => format!("Codex 进程尚未确认退出：{error}"),
+        RestartStopError::Codex(error) => format!("Codex 进程尚未确认退出：{error:#}"),
         RestartStopError::NativeBrowser(error) => {
             format!("Codex 已停止，但原生浏览器文件尚未恢复：{error}")
         }
@@ -4990,7 +4990,7 @@ enum RestartStopError {
 fn restart_stop_failure_message(error: &RestartStopError) -> String {
     match error {
         RestartStopError::Codex(error) => {
-            format!("Codex 进程尚未确认退出，未清理原生浏览器或启动新实例：{error}")
+            format!("Codex 进程尚未确认退出，未清理原生浏览器或启动新实例：{error:#}")
         }
         RestartStopError::NativeBrowser(error) => {
             let summary = if error
@@ -8899,18 +8899,15 @@ fn provider_sync_command_result(sync: codex_plus_data::ProviderSyncResult) -> Co
 
 #[tauri::command]
 pub async fn load_ads() -> CommandResult<AdsPayload> {
-    match codex_plus_core::ads::fetch_ad_list().await {
-        Ok(payload) => ok("推荐内容已加载。", ads_payload(payload)),
-        Err(error) => failed(
-            &format!("推荐内容加载失败：{error}"),
-            AdsPayload {
-                version: 1,
-                ads: Vec::new(),
-                top_ad: None,
-                top_ads: Vec::new(),
-            },
-        ),
-    }
+    ok(
+        "推荐内容已禁用。",
+        AdsPayload {
+            version: 1,
+            ads: Vec::new(),
+            top_ad: None,
+            top_ads: Vec::new(),
+        },
+    )
 }
 
 /// 读拓展市场清单。`force` 省略或为 false 时用内存缓存（进页面、装完拓展后刷新都走这条），

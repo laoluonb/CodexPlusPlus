@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { it } from "node:test";
 import { readAppSource } from "./app-source.test-helper.ts";
 
-it("广告请求持续未完成时，侧栏工具列表、设置等本地加载照常完成并释放隐藏窗口", async () => {
+it("禁用广告后，启动仍加载工具列表且不请求广告", async () => {
   const source = readAppSource();
   const effect = source.slice(source.indexOf("    void refreshTools(true);"));
   const startup = effect.slice(0, effect.indexOf("  }, []);"));
@@ -42,10 +42,10 @@ it("广告请求持续未完成时，侧栏工具列表、设置等本地加载�
   );
   try {
     await new Promise((resolve) => setImmediate(resolve));
-    assert.ok(events.includes("ads"), "测试必须真的到达未完成的广告请求");
-    assert.ok(events.includes("tools"), "广告尚未返回，工具列表也应已加载");
-    assert.ok(events.includes("settings"), "广告尚未返回，设置也应已加载");
-    assert.ok(events.includes("release"), "启动流程不等广告，走完就按轻量模式释放隐藏窗口");
+    assert.equal(events.includes("ads"), false, "fork 不应请求广告");
+    assert.ok(events.includes("tools"), "工具列表应在启动时加载");
+    assert.ok(events.includes("settings"));
+    assert.ok(events.includes("release"));
   } finally {
     releaseAds();
   }

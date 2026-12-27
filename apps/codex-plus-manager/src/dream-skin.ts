@@ -36,6 +36,7 @@ export type DreamSkinThemeConfig = {
     accent?: string;
     [key: string]: unknown;
   };
+  // Legacy fields are accepted for backwards compatibility but never rendered.
   promoTitle?: string;
   promoSub?: string;
   promoUrl?: string;
@@ -161,9 +162,7 @@ export function defaultDreamSkinTheme(): DreamSkinThemeConfig {
     statusText: "THEME ONLINE",
     quote: "Make something wonderful",
     colors: defaultDreamSkinColors(),
-    promoTitle: "感谢 Passion8 赞助",
-    promoSub: "passion8.cc",
-    promoUrl: "https://passion8.cc/register?aff=TuPe",
+    image: "portal-hero.png",
   };
 }
 
@@ -206,6 +205,9 @@ export function normalizeDreamSkinTheme(
   } else {
     delete normalized.stylePreset;
   }
+  delete normalized.promoTitle;
+  delete normalized.promoSub;
+  delete normalized.promoUrl;
   if (colors) {
     normalized.colors = {
       ...colors,

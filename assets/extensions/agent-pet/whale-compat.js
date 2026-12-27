@@ -29,6 +29,35 @@
     return new Response(bytes, { status: 200, headers: { "Content-Type": match[1] } });
   }
 
+  function codexPlusWhaleFitBubble(parent) {
+    const unit = parent?.parentElement?.clientWidth / 1026;
+    if (!(unit > 0) || !parent.clientWidth || !parent.clientHeight) return;
+    // 按每行四角与气泡椭圆的距离求最大字号，避免矩形安全区留下过多空白。
+    // 使用未变换的布局尺寸，保留换行、图片比例及左右镜像。
+    const corners = [];
+    for (const child of parent.children) {
+      if (!child.offsetWidth || !child.offsetHeight) continue;
+      const left = child.offsetLeft - parent.clientWidth / 2;
+      const top = child.offsetTop - parent.clientHeight / 2;
+      for (const x of [left, left + Math.max(child.offsetWidth, child.scrollWidth)]) {
+        for (const y of [top, top + Math.max(child.offsetHeight, child.scrollHeight)]) corners.push([x / unit, y / unit]);
+      }
+    }
+    // SVG 主体椭圆中心 (454,248)，半径 (373,232)，预留描边和字形余量。
+    const computed = parent.ownerDocument?.defaultView?.getComputedStyle(parent);
+    const cx = (parseFloat(computed?.left) || parent.offsetLeft) / unit - 454;
+    const cy = (parseFloat(computed?.top) || parent.offsetTop) / unit - 248;
+    const fits = (scale) => corners.every(([x, y]) => ((cx + x * scale) / (350 - 1 / unit)) ** 2 + ((cy + y * scale) / (210 - 1 / unit)) ** 2 <= 1);
+    let low = 0, high = 1;
+    for (let i = 0; i < 16; i++) {
+      const mid = (low + high) / 2;
+      if (fits(mid)) low = mid; else high = mid;
+    }
+    const fit = fits(1) ? 1 : low;
+    const value = String(Math.floor(fit * 10000) / 10000);
+    if (parent.style.getPropertyValue("--codex-whale-content-fit") !== value) parent.style.setProperty("--codex-whale-content-fit", value);
+  }
+
   function createCodexPlusWhaleFullRuntime(platform) {
     const state = { disposed: false, paused: document.hidden === true, timers: new Map(), rafs: new Map(), observers: new Set(), nodes: new Set(), listeners: [], audio: new Set(), pending: new Set(), media: new Map(), objectUrls: new Set(), subscriptions: [], dispatcher: null, sessionId: "", session: null, sessionAt: 0, sessionPending: null, history: null, historyAt: 0, historyPrices: "", historyPending: null, models: [], relayProfiles: [], turn: null, completed: new Set(), seq: 0, pendingWait: null, completion: null, controls: null, serial: 0 };
     const isolated = Object.create(null);
@@ -401,8 +430,26 @@
     image.prototype = window.Image?.prototype || Object.prototype;
     function audio(url) { const node = mark(new window.Audio()); if (url) node.src = url; return node; }
     audio.prototype = window.Audio?.prototype || Object.prototype;
+    const bubbleParents = new Set();
+    function fitBubbles() {
+      for (const parent of bubbleParents) {
+        if (!parent.isConnected) { bubbleParents.delete(parent); continue; }
+        codexPlusWhaleFitBubble(parent);
+      }
+    }
+    function observeBubbles() {
+      bubbleResize?.disconnect();
+      bubbleMutation?.disconnect();
+      fitBubbles();
+      for (const parent of bubbleParents) {
+        bubbleResize?.observe(parent);
+        for (const child of parent.children) bubbleResize?.observe(child);
+        bubbleMutation?.observe(parent, { childList: true, characterData: true, subtree: true });
+      }
+    }
     const host = {
       active, state, tokens: toTokens,
+      fitBubble(parent) { bubbleParents.add(parent); observeBubbles(); },
       attach(node) { if (active()) state.nodes.add(node); },
       detach(node) { state.nodes.delete(node); },
       initialSound() { return state.startupConfig?.sound !== false; },
@@ -442,11 +489,11 @@
       defaultBubbleItems(items) {
         const copy = JSON.parse(JSON.stringify(items));
         if (copy[0]?.modules) copy[0].modules = [
-          { type: "text", text: "Codex 本机用量", size: 8, bold: true },
+          { type: "text", text: "Codex 今日 tokens", size: 6, bold: true },
           { type: "today", modelId: "codex", size: 20, rgb: "indigo", tpl: "{tokens_today}" },
-          { type: "today", modelId: "codex", size: 4, color: "#9fb0d9", tpl: "今日 tokens · 近7天 {tokens_week}" },
-          { type: "balance", modelId: "current-provider", size: 3, tpl: "供应商余额 {balance}" },
-          { type: "session", size: 3, tpl: "{session}", len: 20 },
+          { type: "today", modelId: "codex", size: 5, color: "#667eb5", tpl: "近7天 {tokens_week}" },
+          { type: "balance", modelId: "current-provider", size: 5, tpl: "供应商余额 {balance}" },
+          { type: "session", size: 5, tpl: "{session}", len: 16 },
         ];
         return copy;
       },
@@ -458,6 +505,8 @@
       },
     };
     const mutation = trackedObserver(window.MutationObserver), resize = trackedObserver(window.ResizeObserver);
+    const bubbleResize = resize ? new resize(fitBubbles) : null;
+    const bubbleMutation = mutation ? new mutation(observeBubbles) : null;
     const environment = [win, doc, fetchCompat, storage, (fn, ms, ...args) => schedule(fn, ms, false, args), clearTimer, (fn, ms, ...args) => schedule(fn, ms, true, args), clearTimer, raf, cancelRaf, mutation, resize, trackedAudioContext, trackedAudioContext, image, audio];
     async function initialize() {
       const configuration = await bridge("/whale/full", { path: "/dsh-whale/size.json", method: "GET", query: {}, body: {} });
@@ -533,6 +582,7 @@
       for (const context of state.audio) { try { void context.close?.().catch?.(() => {}); } catch {} } state.audio.clear();
       for (const node of state.nodes) { if (node.parentNode) node.parentNode.removeChild(node); } state.nodes.clear();
       for (const url of state.objectUrls) URL.revokeObjectURL(url); state.objectUrls.clear(); state.media.clear();
+      bubbleParents.clear();
       state.controls = null;
     }
     listen(document, "visibilitychange", () => pause(document.hidden === true));

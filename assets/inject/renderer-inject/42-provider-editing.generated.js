@@ -1915,8 +1915,10 @@ ${key} = ${value}`]);
     MIN_GATEWAY_PORT: () => MIN_GATEWAY_PORT,
     QUEUE_REASON_PREFIX: () => QUEUE_REASON_PREFIX,
     RECENT_USE_MS: () => RECENT_USE_MS,
+    SPONSORS: () => SPONSORS,
     SESSION_AGENTS: () => SESSION_AGENTS,
     activeAutoGroup: () => activeAutoGroup,
+    activeSponsorIds: () => activeSponsorIds,
     agentModels: () => agentModels,
     agentName: () => agentName,
     agentPoolProviders: () => agentPoolProviders,
@@ -2190,7 +2192,18 @@ ${key} = ${value}`]);
       modelList: ["LongCat-Flash-Chat"],
       websiteUrl: "https://longcat.chat/platform"
     },
-    // ── 聚合/中转（赞助商不在这里，见 sponsorPresets）──
+    {
+      id: "ugqai",
+      name: "UGQai",
+      category: "aggregator",
+      baseUrl: "https://ugq.ai/v1",
+      protocol: "responses",
+      model: "gpt-5.6-sol",
+      modelList: ["gpt-5.6-sol", "codex-auto-review", "gpt-5.4", "gpt-5.4-mini", "gpt-5.5", "gpt-5.6-terra"],
+      websiteUrl: "https://ugq.ai/",
+      apiKeyUrl: "https://ugq.ai/"
+    },
+    // ── 聚合/中转 ──
     {
       id: "siliconflow",
       name: "SiliconFlow",
@@ -2242,6 +2255,12 @@ ${key} = ${value}`]);
       websiteUrl: "https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/codex"
     }
   ];
+  function sponsorPresets(_payload, _now = /* @__PURE__ */ new Date()) {
+    return PRESETS.filter((preset) => preset.id === "ugqai").map((preset) => ({
+      ...preset,
+      ...preset.modelList ? { modelList: [...preset.modelList] } : {}
+    }));
+  }
 
   // apps/codex-plus-manager/src/subscription-policy.ts
   function defaultSubscriptionPolicy() {
@@ -3465,7 +3484,12 @@ ${count + 1}`;
       apiKeyUrl: preset.apiKeyUrl || preset.websiteUrl
     };
   }
-  function gatewayPresets(sponsors = []) {
+  var SPONSORS = [{ id: "ugqai" }];
+  function activeSponsorIds(_now = /* @__PURE__ */ new Date()) {
+    return ["ugqai"];
+  }
+  function gatewayPresets(_source = []) {
+    const sponsors = sponsorPresets();
     const sponsorIds = new Set(sponsors.map((preset) => preset.id));
     const shared = PRESETS.filter((preset) => !sponsorIds.has(preset.id)).map((preset) => toGatewayPreset(preset, preset.category === "official" || preset.category === "cn_official" ? "vendor" : "relay"));
     const vendors = [...GATEWAY_EXTRA_PRESETS.filter((preset) => preset.section === "vendor"), ...shared.filter((preset) => preset.section === "vendor")];

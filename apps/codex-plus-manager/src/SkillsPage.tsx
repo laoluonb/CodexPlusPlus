@@ -1269,4 +1269,3 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
       }}/>}
   </div>;
 }
-

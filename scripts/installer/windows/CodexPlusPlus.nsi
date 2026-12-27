@@ -82,62 +82,44 @@ Function .onInit
 FunctionEnd
 
 ; 主程序退出时负责恢复系统浏览器及清理后台服务，安装器不能强制结束进程。
-; 每 500ms 检查一次；10 秒仍未退出时提示从托盘退出，再重试或取消安装/卸载。
+; 每次检查后间隔 500ms；20 次仍未退出时提示从托盘退出，再重试或取消安装/卸载。
 ; 确认进程退出后再补 500ms 文件锁释放缓冲，避免 File/Delete 撞上残留锁（issue #2362）。
-;
-; 只等 Codex++ 自己（管理界面、多开实例）。Codex / Claude 等程序按各自配置拉起的
-; `codex-plus-plus.exe --codex-plus-<名称>-mcp` 子进程归那些程序管，Codex++ 退出后照样在跑，
-; 托盘里也找不到；按进程名一律等待会一直弹「请从托盘退出」，点取消又中止整次更新（issue #3153）。
-; 所以先用 PowerShell 按命令行排除这类 MCP 子进程；PowerShell 不可用时退回 tasklist 按进程名判断。
-; tasklist 判据用输出 + 字符串包含，不用其退出码（实测 Win11 无匹配仍返回 0），
-; 也不用 cmd 管道 find（PATH 里的 Unix find.exe 会劫持、多层引号易变形）。
-!macro WAIT_FOR_PROCESS_EXIT UNFUNC UNSTR
+; 安装只等待本目录的主界面；独立 MCP 可继续服务当前 Codex。
+; 卸载仍等待所有角色，避免删掉正在使用的工具。
+!macro WAIT_FOR_PROCESS_EXIT UNFUNC BACKGROUND_ARG
   Function ${UNFUNC}
-    Pop $1
+    InitPluginsDir
+    SetOutPath "$PLUGINSDIR"
+    !if "${UNFUNC}" == "WaitForProcessExit"
+      File "check-processes.ps1"
+    !else
+      CopyFiles /SILENT "$INSTDIR\check-processes.ps1" "$PLUGINSDIR\check-processes.ps1"
+    !endif
     StrCpy $2 0
   wait_loop:
-    ; nsExec 直接 CreateProcess，不经 cmd；外层用反引号，里面的单双引号都不用转义，$$ 是字面 $。
-    nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$ErrorActionPreference='Stop'; $$n=@(Get-CimInstance Win32_Process -Filter 'Name=''$1''' | Where-Object { $$_.CommandLine -notmatch '--codex-plus-[a-z0-9-]*-mcp' }).Count; 'CODEX_PLUS_RUNNING=' + $$n"`
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\check-processes.ps1" -InstallDir "$INSTDIR" ${BACKGROUND_ARG}'
     Pop $0
     Pop $9
-    StrCmp $0 "0" 0 wait_tasklist
-    !if "${UNSTR}" == ""
-      ${StrStr} $8 "$9" "CODEX_PLUS_RUNNING="
-    !else
-      ${UnStrStr} $8 "$9" "CODEX_PLUS_RUNNING="
-    !endif
-    StrCmp $8 "" wait_tasklist 0
-    StrCpy $8 $8 "" 19
-    IntOp $8 $8 + 0
-    IntCmp $8 0 wait_done wait_done wait_running
-  wait_tasklist:
-    nsExec::ExecToStack '$SYSDIR\tasklist.exe /FI "IMAGENAME eq $1" /NH'
-    Pop $0
-    Pop $9
-    !if "${UNSTR}" == ""
-      ${StrStr} $8 "$9" "$1"
-    !else
-      ${UnStrStr} $8 "$9" "$1"
-    !endif
-    StrCmp $8 "" wait_done 0
-  wait_running:
+    StrCmp $0 "0" wait_done 0
     IntOp $2 $2 + 1
     IntCmp $2 20 wait_prompt 0 wait_prompt
     Sleep 500
     Goto wait_loop
   wait_prompt:
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Codex++ 仍在运行（$1）。请从系统托盘退出 Codex++、关闭多开实例，等待后台服务清理完成后点“重试”。$\n$\n点“取消”会中止本次操作。" /SD IDCANCEL IDRETRY wait_retry IDCANCEL wait_cancel
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法确认 Codex++ 已退出。请从系统托盘退出 Codex++ 后重试；卸载时还需关闭 Codex，以释放后台工具。" /SD IDCANCEL IDRETRY wait_retry IDCANCEL wait_cancel
   wait_retry:
     StrCpy $2 0
     Goto wait_loop
   wait_cancel:
+    SetErrorLevel 1
     Abort
   wait_done:
     Sleep 500
+    SetOutPath "$INSTDIR"
   FunctionEnd
 !macroend
-!insertmacro WAIT_FOR_PROCESS_EXIT WaitForProcessExit ""
-!insertmacro WAIT_FOR_PROCESS_EXIT un.WaitForProcessExit un.
+!insertmacro WAIT_FOR_PROCESS_EXIT WaitForProcessExit "-AllowBackground"
+!insertmacro WAIT_FOR_PROCESS_EXIT un.WaitForProcessExit ""
 
 ; 安装目录若被手动改到 Program Files 等系统目录，普通权限写不进
 ; codex-plus-plus.exe，安装时报“无权限操作”并要求提权（issue #3061）。
@@ -180,108 +162,42 @@ Section "Install"
   ReadRegStr $ExistingInstall HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Codex++" "InstallLocation"
   existing_install_checked:
 
-  Push "codex-plus-plus.exe"
-  Call WaitForProcessExit
-  Push "codex-plus-plus-manager.exe"
   Call WaitForProcessExit
 
-  ; 两个新文件都在目标卷解包完成后才动旧版。写入失败不能选“忽略”继续安装。
-  ClearErrors
-  SetOutPath "$INSTDIR"
-  IfErrors stage_failed
-  GetTempFileName $0 "$INSTDIR"
-  IfErrors stage_failed
-  Delete "$0"
-  IfErrors stage_failed
-  CreateDirectory "$0"
-  IfErrors stage_failed
-  StrCpy $StageDir "$0"
-  SetOutPath "$StageDir"
-  IfErrors stage_failed
-  SetOverwrite on
-  File "${ROOT}\dist\windows\app\codex-plus-plus.exe"
-  IfErrors stage_failed
-  IfFileExists "$StageDir\codex-plus-plus.exe" 0 stage_failed
-  WriteUninstaller "$StageDir\uninstall.exe"
-  IfErrors stage_failed
-  IfFileExists "$StageDir\uninstall.exe" 0 stage_failed
-  SetOutPath "$INSTDIR"
-  IfErrors stage_failed
-
-  ; 旧管理工具退出后锁可能延迟释放（#2460）。保留两份旧程序到切换完成。
-  IfFileExists "$INSTDIR\codex-plus-plus-manager.exe" 0 legacy_binary_ready
-  StrCpy $BackupTries 0
-  legacy_binary_backup_loop:
-    ClearErrors
-    Rename "$INSTDIR\codex-plus-plus-manager.exe" "$StageDir\previous-manager.exe"
-    IfErrors 0 legacy_binary_ready
-    IntOp $BackupTries $BackupTries + 1
-    IntCmp $BackupTries 20 legacy_binary_backup_failed
+  ; 双程序版本升级时只保留统一应用。旧管理工具可能在本安装器被拉起后
+  ; 才真正退出（更新入口本身就跑在 manager 里），WaitForProcessExit 看到
+  ; 进程名消失时文件锁未必立刻释放，Delete 会静默失败；此处再轮询重试，
+  ; 而不是一次失败就把整次安装 Abort 掉（issue #2460）。
+  StrCpy $LegacyDeleteTries 0
+  legacy_binary_delete_loop:
+  Delete "$INSTDIR\codex-plus-plus-manager.exe"
+  IfFileExists "$INSTDIR\codex-plus-plus-manager.exe" 0 legacy_binary_removed
+    IntOp $LegacyDeleteTries $LegacyDeleteTries + 1
+    IntCmp $LegacyDeleteTries 20 legacy_binary_delete_failed
     Sleep 500
-    Goto legacy_binary_backup_loop
-  legacy_binary_backup_failed:
-    MessageBox MB_OK|MB_ICONSTOP "旧管理工具仍被占用。请退出 Codex++ 后重新安装。" /SD IDOK
+    Goto legacy_binary_delete_loop
+  legacy_binary_delete_failed:
+    MessageBox MB_OK|MB_ICONSTOP "旧管理工具仍被占用。请退出 Codex++ 后重新安装。"
     Abort
-  legacy_binary_ready:
-  ; 外部客户端的 MCP 可继续使用改名后的旧映像（#3153），主程序被锁时保留重试（#3061）。
+  legacy_binary_removed:
+  ; MCP 与界面共用 exe。已退出界面但 MCP 仍运行时，Windows 允许同目录重命名
+  ; 映像，再写入新版；旧 MCP 继续使用原映像，不强杀当前 Codex 或它的工具。
+  Delete "$INSTDIR\codex-plus-plus.exe"
   IfFileExists "$INSTDIR\codex-plus-plus.exe" 0 main_binary_ready
-  StrCpy $BackupTries 0
-  main_binary_backup_loop:
-    ClearErrors
-    Rename "$INSTDIR\codex-plus-plus.exe" "$StageDir\previous-app.exe"
-    IfErrors 0 main_binary_ready
-    IntOp $BackupTries $BackupTries + 1
-    IntCmp $BackupTries 20 main_binary_backup_failed
-    Sleep 500
-    Goto main_binary_backup_loop
-  main_binary_backup_failed:
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法替换 codex-plus-plus.exe：文件仍被占用或无写入权限。请从系统托盘退出 Codex++，检查杀毒软件是否锁定该文件。若安装目录在 Program Files 等系统目录，请改用默认安装目录或以管理员身份运行安装器。$\n$\n点“重试”继续等待，点“取消”中止安装。" /SD IDCANCEL IDRETRY main_binary_backup_retry IDCANCEL restore_previous
-  main_binary_backup_retry:
-    StrCpy $BackupTries 0
-    Goto main_binary_backup_loop
+  Delete "$INSTDIR\codex-plus-plus.previous.exe"
+  IfFileExists "$INSTDIR\codex-plus-plus.previous.exe" main_binary_busy 0
+  ClearErrors
+  Rename "$INSTDIR\codex-plus-plus.exe" "$INSTDIR\codex-plus-plus.previous.exe"
+  IfErrors main_binary_busy main_binary_ready
+  main_binary_busy:
+    MessageBox MB_OK|MB_ICONSTOP "旧版 Codex 后台工具仍占用程序文件。请关闭 Codex 后重新安装。" /SD IDOK
+    SetErrorLevel 1
+    Abort
   main_binary_ready:
-  IfFileExists "$INSTDIR\uninstall.exe" 0 install_new_files
-  ClearErrors
-  Rename "$INSTDIR\uninstall.exe" "$StageDir\previous-uninstaller.exe"
-  IfErrors restore_previous
-  install_new_files:
-  ClearErrors
-  Rename "$StageDir\uninstall.exe" "$INSTDIR\uninstall.exe"
-  IfErrors restore_previous
-  Rename "$StageDir\codex-plus-plus.exe" "$INSTDIR\codex-plus-plus.exe"
-  IfErrors 0 files_committed
-  Rename "$INSTDIR\uninstall.exe" "$StageDir\uninstall.exe"
-
-  ; 每份备份独立恢复。原位置若被其他文件占用，Rename 会保留备份。
-  restore_previous:
-  IfFileExists "$StageDir\previous-app.exe" 0 +2
-    Rename "$StageDir\previous-app.exe" "$INSTDIR\codex-plus-plus.exe"
-  IfFileExists "$StageDir\previous-manager.exe" 0 +2
-    Rename "$StageDir\previous-manager.exe" "$INSTDIR\codex-plus-plus-manager.exe"
-  IfFileExists "$StageDir\previous-uninstaller.exe" 0 +2
-    Rename "$StageDir\previous-uninstaller.exe" "$INSTDIR\uninstall.exe"
-  IfFileExists "$StageDir\previous-app.exe" rollback_incomplete
-  IfFileExists "$StageDir\previous-manager.exe" rollback_incomplete
-  IfFileExists "$StageDir\previous-uninstaller.exe" rollback_incomplete
-  stage_failed:
-    MessageBox MB_OK|MB_ICONSTOP "安装失败，原有程序已保留。请检查磁盘空间和安装目录的写入权限后再试。" /SD IDOK
-    Abort
-  rollback_incomplete:
-    MessageBox MB_OK|MB_ICONSTOP "安装失败，未能完全恢复旧版。请保留以下目录内的 previous-*.exe 备份并手动恢复：$\n$StageDir" /SD IDOK
-    Abort
-
-  files_committed:
-  Delete "$INSTDIR\codex-plus-plus.exe.*.old"
-  Delete "$StageDir\previous-manager.exe"
-  Delete "$StageDir\previous-uninstaller.exe"
-  Delete "$StageDir\previous-app.exe"
-  IfFileExists "$StageDir\previous-app.exe" 0 backup_cleanup_done
-    ; 仍由 MCP 使用的旧映像留到下次升级或卸载时再清理。
-    ${GetFileName} "$StageDir" $0
-    Rename "$StageDir\previous-app.exe" "$INSTDIR\codex-plus-plus.exe.$0.old"
-  backup_cleanup_done:
-  RMDir "$StageDir"
-  StrCpy $StageDir ""
+  File "${ROOT}\dist\windows\app\codex-plus-plus.exe"
+  File "check-processes.ps1"
+  ; 无运行中的旧 MCP 时可立即移除唯一备份；被占用则保留到下次安装/卸载。
+  Delete "$INSTDIR\codex-plus-plus.previous.exe"
 
   ; 只迁移确实存在的桌面入口，用户删掉的入口在升级时仍不补建（issue #2376）。
   StrCpy $HadDesktopEntry 0
@@ -316,7 +232,7 @@ Section "Install"
   ; 卸载项，而运行时装过、之后走 NSIS 卸载的机器永远删不掉 CodexPlusPlus 那条。
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "DisplayName" "Codex++"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "Publisher" "BigPizzaV3"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "Publisher" "laoluonb"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "DisplayIcon" "$INSTDIR\codex-plus-plus.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus" "UninstallString" '"$INSTDIR\uninstall.exe"'
@@ -347,9 +263,6 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
-  Push "codex-plus-plus.exe"
-  Call un.WaitForProcessExit
-  Push "codex-plus-plus-manager.exe"
   Call un.WaitForProcessExit
 
   ; 删除主程序前恢复 config.toml：仍指向本机代理 127.0.0.1:57321 时清回官方配置，
@@ -382,6 +295,18 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\Codex++\Codex++ 管理工具.lnk"
   Delete "$SMPROGRAMS\Codex++\Codex++ 绠＄悊宸ュ叿.lnk"
   RMDir "$SMPROGRAMS\Codex++"
+
+  Delete "$INSTDIR\codex-plus-plus.exe"
+  Delete "$INSTDIR\codex-plus-plus.previous.exe"
+  Delete "$INSTDIR\codex-plus-plus-manager.exe"
+  Delete "$INSTDIR\check-processes.ps1"
+
+  ; NSIS 的 Delete 遇到被占用文件会静默失败，用户会误以为卸载干净。
+  ; 残留检测提示用户先从托盘退出，避免“卸载后重装”继续失败（issue #2362）。
+  IfFileExists "$INSTDIR\codex-plus-plus.exe" 0 +2
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Codex++ 仍被占用，未能删除。请从系统托盘退出 Codex++（或结束该进程）后重新卸载或安装。"
+
+  Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 
   ; 正式键 + legacy 键都删（issue #2339）：正式键是运行时写入的 CodexPlusPlus，

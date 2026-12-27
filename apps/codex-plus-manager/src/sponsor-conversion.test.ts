@@ -95,19 +95,7 @@ test("本地推荐缓存：保存成功清单，读取时自动过滤已过期�
   assert.equal(storage.getItem(ADS_CACHE_STORAGE_KEY), null);
 });
 
-test("带时区的推荐在指定时刻同时从缓存和供应商预设过期", () => {
-  const storage = memoryStorage();
-  const ads = sampleAds("2026-12-20T16:30:00+08:00");
-  saveCachedAds(ads, storage);
-  const before = new Date("2026-12-20T08:29:59.999Z");
-  const expired = new Date("2026-12-20T08:30:00Z");
-  assert.ok(loadCachedAds(storage, before));
-  assert.ok(sponsorPresets(ads, before).length);
-  assert.equal(loadCachedAds(storage, expired), null);
-  assert.deepEqual(sponsorPresets(ads, expired), []);
-});
-
-test("赞助商预设缺失 apiKeyUrl 时回落到 websiteUrl", () => {
+test("远程赞助商预设不能覆盖固定 UGQai", () => {
   const presets = sponsorPresets({
     ads: [
       {
@@ -128,11 +116,11 @@ test("赞助商预设缺失 apiKeyUrl 时回落到 websiteUrl", () => {
     ],
   }, new Date(2026, 11, 9));
   const gw = gatewayPresets(presets).find((item) => item.key === "apikeyfun");
-  assert.ok(gw);
-  assert.equal(gw.apiKeyUrl, "https://apikey.fan");
+  assert.equal(gw, undefined);
+  assert.ok(gatewayPresets(presets).some((item) => item.key === "ugqai"));
 });
 
-test("ProviderFormDialog 接通可点击「获取 Key」，App 启动先读缓存且失败不覆盖", () => {
+test("ProviderFormDialog 接通可点击「获取 Key」，App 不读取远程广告", () => {
   const form = readFileSync(new URL("./ProviderFormDialog.tsx", import.meta.url), "utf8");
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
 
@@ -140,8 +128,7 @@ test("ProviderFormDialog 接通可点击「获取 Key」，App 启动先读缓�
   assert.match(form, /className="pf-head-link" onClick=\{openKeyUrl\}/);
   assert.match(form, /onClick=\{openKeyUrl\}[\s\S]*?\{t\("获取 Key"\)\}/);
 
-  assert.match(app, /useState<AdsResult \| null>\(\(\) => loadCachedAds\(\)\)/);
-  assert.match(app, /if \(isSuccessStatus\(result\.status\)\) \{\n\s*setAds\(result\);\n\s*setSponsorAds\(result\);\n\s*saveCachedAds\(result\);/);
+  assert.doesNotMatch(app, /loadCachedAds|saveCachedAds|load_ads/);
 
   assert.ok(EN_PLAIN["获取 Key"]);
 });

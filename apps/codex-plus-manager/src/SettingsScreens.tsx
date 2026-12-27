@@ -858,20 +858,14 @@ export function AboutScreen({
             <CxRow title={t("Codex 版本")}>
               <span className="cx-set-value">{overview?.codex_version ?? t("未检测到")}</span>
             </CxRow>
-            <CxRow detail="github.com/BigPizzaV3/CodexPlusPlus" onClick={() => openUrl("https://github.com/BigPizzaV3/CodexPlusPlus")} title={t("项目地址")}>
+            <CxRow detail="github.com/laoluonb/CodexPlusPlus" onClick={() => openUrl("https://github.com/laoluonb/CodexPlusPlus")} title={t("项目地址")}>
               <ExternalLink aria-hidden="true" className="cx-set-chevron" />
             </CxRow>
           </CxCard>
         </CxSection>
-        <CxSection title={t("反馈与社区")}>
+        <CxSection title={t("反馈")}>
           <CxCard>
-            <CxRow detail={t("在 GitHub Issues 报告问题或提建议")} icon={<Github />} onClick={() => openUrl("https://github.com/BigPizzaV3/CodexPlusPlus/issues")} title={t("反馈问题")}>
-              <ExternalLink aria-hidden="true" className="cx-set-chevron" />
-            </CxRow>
-            <CxRow detail="discord.gg/y96kX7A76v" icon={<MessageCircle />} onClick={() => openUrl("https://discord.gg/y96kX7A76v")} title="Discord">
-              <ExternalLink aria-hidden="true" className="cx-set-chevron" />
-            </CxRow>
-            <CxRow detail="t.me/CodexPlusPlus" icon={<MessageCircle />} onClick={() => openUrl("https://t.me/CodexPlusPlus")} title="Telegram">
+            <CxRow detail={t("在 GitHub Issues 报告问题或提建议")} icon={<Github />} onClick={() => openUrl("https://github.com/laoluonb/CodexPlusPlus/issues")} title={t("反馈问题")}>
               <ExternalLink aria-hidden="true" className="cx-set-chevron" />
             </CxRow>
           </CxCard>
@@ -900,6 +894,23 @@ export function AgentSettingsScreen({
   return (
     <>
       <TopbarActions><SettingsAutoSave className="cx-set-autosave" dirty={dirty} form={form} actions={actions} /></TopbarActions>
+      <CxSection id="codex-settings-data-location" title={t("数据位置")}>
+        <CxRow title={t("Codex .codex 目录")}>
+          <Input value={form.codexHomePath} onChange={(event) => onFormChange({ ...form, codexHomePath: event.currentTarget.value })} placeholder={t("留空使用默认 ~/.codex")} />
+        </CxRow>
+        <CxRow title={t("Workspaces 目录")} detail={t("保存后重启 Codex++，新的 Codex 数据和工作区将使用这些目录。")}>
+          <Input value={form.workspacesPath} onChange={(event) => onFormChange({ ...form, workspacesPath: event.currentTarget.value })} placeholder={t("留空使用默认工作区位置")} />
+        </CxRow>
+      </CxSection>
+      <CxSection id="codex-settings-usage-history" title={t("本机用量历史")}>
+        <CxRow title={t("启用本机用量历史")} detail={t("允许扩展按需读取本机用量元数据，默认关闭。")}>
+          <Switch
+            label={t("启用本机用量历史")}
+            on={form.usageHistoryEnabled}
+            onToggle={() => onFormChange({ ...form, usageHistoryEnabled: !form.usageHistoryEnabled })}
+          />
+        </CxRow>
+      </CxSection>
       <CxRow
         detail={t("启动 Codex 时跳过云端会话连接（设置 CODEX_APP_SERVER_FORCE_CLI=1），解决纯 API / 未登录 ChatGPT 模式下打开设置触发高频重连卡死。重启 Codex 后生效。")}
         title={t("跳过云会话连接")}

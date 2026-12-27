@@ -1532,7 +1532,7 @@ impl BridgeRuntimeService for CoreRuntimeService {
     }
 
     async fn ads(&self) -> anyhow::Result<Value> {
-        crate::ads::fetch_ad_list().await
+        Ok(json!({ "version": 1, "ads": [] }))
     }
 }
 

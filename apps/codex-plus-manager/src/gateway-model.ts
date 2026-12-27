@@ -4,7 +4,7 @@
  * 模型名三种写法：裸模型名（池里提供它的供应商依次尝试）、`<供应商 id>/<模型>`、`group/<组 id>`。
  */
 import { t, tf } from "./i18n.ts";
-import { PRESETS, type ProviderPreset } from "./presets.ts";
+import { PRESETS, sponsorPresets, type ProviderPreset } from "./presets.ts";
 import { imageCompressionForProtocol } from "./compat-toggle-options.ts";
 import { modelSlugFromRowName } from "./model-metadata.ts";
 import { normalizeSubscriptionPolicy, type SubscriptionPolicy, type SubscriptionPolicyInput } from "./subscription-policy.ts";
@@ -2046,11 +2046,16 @@ export function toGatewayPreset(preset: ProviderPreset, section: PresetSection):
   };
 }
 
-/**
- * 「添加供应商」里的全部预设：赞助商单独一组放在最前（来自远端推荐清单，见 sponsorPresets），
- * 然后是厂商（官方 / 国内官方）、中转、本机。
- */
-export function gatewayPresets(sponsors: ProviderPreset[] = []): GatewayPreset[] {
+/** 本 fork 唯一的赞助商入口，兼容原有按日期查询的调用。 */
+export const SPONSORS: Array<{ id: string; expiresAt?: string }> = [{ id: "ugqai" }];
+
+export function activeSponsorIds(_now: Date = new Date()): string[] {
+  return ["ugqai"];
+}
+
+/** 赞助商、厂商、中转、本机；远端预设不能覆盖本 fork 的固定赞助商。 */
+export function gatewayPresets(_source: ProviderPreset[] | Date = []): GatewayPreset[] {
+  const sponsors = sponsorPresets();
   const sponsorIds = new Set(sponsors.map((preset) => preset.id));
   const shared = PRESETS.filter((preset) => !sponsorIds.has(preset.id)).map((preset) =>
     toGatewayPreset(preset, preset.category === "official" || preset.category === "cn_official" ? "vendor" : "relay"));

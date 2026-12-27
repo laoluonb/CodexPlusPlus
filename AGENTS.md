@@ -4,6 +4,8 @@
 
 ## 项目结构
 
+本仓库是用户自己的 [CodexPlusPlus](https://github.com/laoluonb/CodexPlusPlus) fork（upstream = https://github.com/BigPizzaV3/CodexPlusPlus.git），支持按模型粒度配置上下文窗口与自动压缩阈值（对应 issue #1171 / #931）。
+
 这是一个 Rust workspace 与 Tauri 桌面应用。核心能力包括 Codex 配置与启动管理、供应商和模型目录、网关、数据管理，以及 Codex / Claude Desktop 扩展。
 
 - `crates/codex-plus-core/`：核心逻辑、配置、网关、启动与扩展运行时

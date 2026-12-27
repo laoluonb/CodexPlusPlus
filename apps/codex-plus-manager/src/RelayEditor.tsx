@@ -982,7 +982,7 @@ export function RelayProfileDetail({
             <header className="pf-head">
               <Avatar baseUrl={draft.baseUrl} name={modalTitle} />
               <div>
-                <strong id={titleId}>{modalTitle}</strong>
+                <strong id={titleId} title={modalTitle}>{modalTitle}</strong>
                 <small>{hasUnsavedChanges ? `${detailStatus} · ${t("有未保存修改")}` : detailStatus}</small>
               </div>
               <button aria-label={t("关闭")} className="pf-icon" onClick={() => void requestClose()} type="button">

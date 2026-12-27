@@ -41,62 +41,48 @@ test("DeepSeek preset uses the official Responses integration", () => {
   assert.deepEqual(preset.modelList, ["deepseek-v4-flash", "deepseek-v4-pro"]);
 });
 
+test("UGQai replaces TorchAI while preserving the configured models", () => {
+  const preset = PRESETS.find((candidate) => candidate.id === "ugqai");
+  assert.ok(preset);
+  assert.equal(preset.name, "UGQai");
+  assert.equal(preset.baseUrl, "https://ugq.ai/v1");
+  assert.equal(preset.websiteUrl, "https://ugq.ai/");
+  assert.equal(preset.apiKeyUrl, "https://ugq.ai/");
+  assert.equal(PRESETS.some((candidate) => candidate.id === "torchai"), false);
+  assert.equal(preset.protocol, "responses");
+  assert.equal(preset.model, "gpt-5.6-sol");
+  assert.deepEqual(preset.modelList, ["gpt-5.6-sol", "codex-auto-review", "gpt-5.4", "gpt-5.4-mini", "gpt-5.5", "gpt-5.6-terra"]);
+});
+
 // GrooRoute 赞助已于 2026-10-15 到期：预设与推广链接一并下线。
 test("expired GrooRoute sponsor preset is removed", () => {
   assert.equal(PRESETS.some((candidate) => candidate.id === "grooroute"), false);
 });
 
-test("sponsor presets are not built in", () => {
-  for (const id of ["jojocode-max", "runapi", "apikeyfun", "cccccc-api", "tokenmy", "vegaapi"]) {
-    assert.equal(PRESETS.some((candidate) => candidate.id === id), false, id);
+test("removed sponsor presets are absent from all provider catalogs", () => {
+  for (const id of ["jojocode-max", "runapi", "apikeyfun", "cccccc-api", "tokenmy"]) {
+    assert.equal(PRESETS.some((preset) => preset.id === id), false, id);
   }
 });
 });
 
-describe("sponsor presets from the remote ad list", () => {
-  const ad = (id: string, preset: unknown, extra: Record<string, unknown> = {}) => ({
-    id: `${id}-ad`, type: "sponsor", title: id, description: "d", url: "https://example.test", preset, ...extra,
-  });
-  const preset = (id: string, extra: Record<string, unknown> = {}) => ({
-    id, name: id.toUpperCase(), baseUrl: `https://${id}.example/v1`, protocol: "responses", model: "", ...extra,
-  });
-
-  it("returns nothing when the list did not load", () => {
-    assert.deepEqual(sponsorPresets(null), []);
-    assert.deepEqual(sponsorPresets({ ads: [] }), []);
-  });
-
-  it("reads the preset of each sponsor ad, top slots first, as an aggregator preset", () => {
-    const presets = sponsorPresets({
-      topAds: [ad("jojo", preset("jojocode-max", { websiteUrl: "https://max2.jojocode.com/" }))],
-      ads: [
-        ad("apikey", preset("apikeyfun", { model: "gpt-5.5", modelList: ["gpt-5.5", " ", 3], apiKeyUrl: "javascript:alert(1)" })),
-        ad("plain", undefined),
-        ad("jojo-again", preset("jojocode-max")),
-        { ...ad("normal", preset("normal")), type: "normal" },
-      ],
-    });
-    assert.deepEqual(presets, [
-      { id: "jojocode-max", name: "JOJOCODE-MAX", websiteUrl: "https://max2.jojocode.com/", category: "aggregator", baseUrl: "https://jojocode-max.example/v1", protocol: "responses", model: "" },
-      { id: "apikeyfun", name: "APIKEYFUN", category: "aggregator", baseUrl: "https://apikeyfun.example/v1", protocol: "responses", model: "gpt-5.5", modelList: ["gpt-5.5"] },
-    ]);
+describe("fork sponsor catalog", () => {
+  it("always uses the configured UGQai preset, including offline and future dates", () => {
+    const expected = PRESETS.filter((preset) => preset.id === "ugqai");
+    assert.equal(expected.length, 1);
+    for (const payload of [null, { ads: [] }, {
+      topAds: [{ type: "sponsor", preset: { id: "ugqai", name: "changed", baseUrl: "https://wrong.example/v1", protocol: "responses", model: "wrong" } }],
+      ads: ["jojocode-max", "runapi", "apikeyfun", "cccccc-api", "tokenmy", "vegaapi"].map((id) => ({
+        type: "sponsor", preset: { id, name: id, baseUrl: "https://wrong.example/v1", protocol: "responses", model: "" },
+      })),
+    }]) {
+      assert.deepEqual(sponsorPresets(payload, new Date(2030, 0, 1)), expected);
+    }
   });
 
-  it("drops presets with a bad address or protocol", () => {
-    const presets = sponsorPresets({
-      ads: [
-        ad("a", preset("a", { baseUrl: "javascript:alert(1)" })),
-        ad("b", preset("b", { protocol: "anthropicMessages" })),
-        ad("c", preset("c", { name: " " })),
-        ad("d", preset("d", { protocol: "chatCompletions" })),
-      ],
-    });
-    assert.deepEqual(presets.map((item) => [item.id, item.protocol]), [["d", "chatCompletions"]]);
-  });
-
-  it("keeps a sponsor through its expiry day and drops it the day after", () => {
-    const payload = { ads: [ad("apikey", preset("apikeyfun"), { expires_at: "2026-12-22" })] };
-    assert.equal(sponsorPresets(payload, new Date(2026, 11, 22, 23, 59)).length, 1);
-    assert.equal(sponsorPresets(payload, new Date(2026, 11, 23)).length, 0);
+  it("returns independent model lists so consumers cannot change the configured catalog", () => {
+    const before = structuredClone(sponsorPresets());
+    sponsorPresets()[0].modelList?.push("changed");
+    assert.deepEqual(sponsorPresets(), before);
   });
 });

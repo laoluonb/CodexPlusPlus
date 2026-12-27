@@ -2,8 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Languages, Moon, Rocket, Sun, AppWindow } from "lucide-react";
-import { loadCachedAds, saveCachedAds } from "./ads-cache";
-import { setSponsorAds } from "./sponsor-store";
+import { withMarketTimeout } from "./script-market-model";
 import { keepUserScriptRuntime, managerExtensionPages, managerPageOverrideConflicts, managerPageOverrides, type ManagerExtensionPage } from "./extension-manager-pages";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
 import { Button } from "@/components/ui/button";
@@ -42,7 +41,6 @@ import { configureRelayProfileEditing, createRelayProfile, syncLegacyRelayFields
 import { toggledThemePreference } from "./theme-mode";
 import type {
   Actions,
-  AdsResult,
   BackendSettings,
   ClaudeLocalStatus,
   CommandResult,
@@ -292,7 +290,6 @@ export function App() {
   useEffect(() => {
     if (wizardOpen || tourOpen) setPaletteOpen(false);
   }, [wizardOpen, tourOpen]);
-  const [ads, setAds] = useState<AdsResult | null>(() => loadCachedAds());
   const [publishExtensionId, setPublishExtensionId] = useState("");
   const overviewRequestSequence = useRef(0);
   const settingsRequestSeqRef = useRef(0);
@@ -739,7 +736,6 @@ export function App() {
         loads.push(refreshScriptMarket(true), refreshUserScriptInventory());
         break;
       case "home":
-        loads.push(refreshAds(true));
         break;
       case "agentSettings":
         loads.push(refreshOverview(true), refreshWatcher(true), refreshAutoTakeover(true));
@@ -838,17 +834,6 @@ export function App() {
     }
   };
 
-  const refreshAds = async (silent = false) => {
-    const result = await run(() => call<AdsResult>("load_ads"));
-    if (result) {
-      if (isSuccessStatus(result.status)) {
-        setAds(result);
-        setSponsorAds(result);
-        saveCachedAds(result);
-      }
-      if (!silent) showResultNotice(t("推荐内容"), result, { silentSuccess: true });
-    }
-  };
 
   const copyText = async (text: string, message: string) => {
     try {
@@ -913,7 +898,6 @@ export function App() {
       });
     }
     // 启动落在首页，首页就是赞助商推荐，所以启动就拉一次；它是网络请求，不挡后面的本地加载。
-    void refreshAds(true);
     const localLoads = Promise.all([
       settingsLoad,
       refreshOverview(true),
@@ -1480,7 +1464,6 @@ export function App() {
       importMagpieProviders,
       refreshLiveContextEntries,
       syncLiveContextEntries,
-      refreshAds,
       refreshScriptMarket,
       refreshUserScriptInventory,
       reloadUserScripts: async () => { await reloadUserScripts(); },
@@ -2075,8 +2058,9 @@ export function App() {
     return { id: `${group}:${routeId}`, group, label: item.label, keywords: `${routeId} ${keywords}`, icon: <Icon className="h-4 w-4" />, run };
   };
   const pushCommand = (command: PaletteCommand | null) => { if (command) paletteCommands.push(command); };
-  // 分组按顺序出标题：「全局管理」几项连在一起（首页打头），「本地服务」的三页排在它后面。
-  pushCommand(routeCommand("home", t("全局管理"), () => void navigate("home"), "home ads 推荐 赞助"));
+  // 分组按顺序出标题：「全局管理」几项连在一起（首页、总览打头），「本地服务」排在它后面，和侧栏顺序一致。
+  pushCommand(routeCommand("home", t("全局管理"), () => void navigate("home"), "home 状态 常用入口"));
+  pushCommand(routeCommand("hub", t("全局管理"), () => void navigate("hub"), "hub overview topology 总览 拓扑 网关 本地服务"));
   managementNavigationRoutes.forEach((routeId) => pushCommand(routeCommand(routeId, t("全局管理"), () => void navigate(routeId))));
   pushCommand(routeCommand("requestLog", t("全局管理"), () => void navigate("requestLog"), "usage requests"));
   const serviceKeywords: Partial<Record<Route, string>> = {
@@ -2512,7 +2496,7 @@ export function App() {
           ) : null}
           {route === "home" ? (
             <HomeScreen
-              ads={ads}
+
               actions={actions}
               tools={visibleToolEntries}
               codexRunning={codexAppRunning}

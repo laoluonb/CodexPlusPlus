@@ -1,4 +1,4 @@
-// 首页：双卡启动台（Codex / Claude）+ 今日数字 + 左图右文精选推荐 + 紧凑赞助商列表。
+// 首页：Agent 启动台与本机用量、服务和常用入口。
 import { useState, type CSSProperties } from "react";
 import {
   ArrowRight,
@@ -16,22 +16,17 @@ import { providerEnabled, type UsageRange } from "./gateway-model";
 import { TodayStats } from "./TodayStats";
 import { intlLocale, t, tf } from "@/i18n";
 import { CxBanner, CxSection, CxStatusIcon } from "./cx-layout";
-import type { Actions, AdItem, AdsResult, AutoTakeoverResult, ToolEntry } from "./app-types";
+import type { Actions, AutoTakeoverResult, ToolEntry } from "./app-types";
 import { autoTakeoverView, enhancementPlatform, StatusBadge, ToggleVisual } from "./app-shared";
 import { type Route, type ToolId } from "./routes";
 
 /// 置顶赞助位：只读广告源的 `top_ad/topAds`（`top_ad` 可以是单个对象或数组），过期的不显示。
-function featuredAds(ads: AdsResult | null): AdItem[] {
-  const sourceAds = ads?.topAds?.length ? ads.topAds : ads?.topAd ? [ads.topAd] : [];
-  return sourceAds.filter((ad) => !isAdExpired(ad.expires_at));
-}
 
 /// 首页：整个程序的落脚页。
 /// - 顶层：Codex / Claude 双卡启动台（各自整合连接方式摘要与自动接管底栏）
 /// - 中层：今日数字一排（调用 / 成功率 / Tokens / 费用），明细去「用量」
 /// - 下层：精选推荐（单条置顶左图右文横排，多条均分列排）与全部更多赞助商（紧凑双列，去重且不折叠）
 export function HomeScreen({
-  ads,
   actions,
   tools,
   codexRunning,
@@ -43,7 +38,6 @@ export function HomeScreen({
   autoTakeoverOn,
   watcherEnabled,
 }: {
-  ads: AdsResult | null;
   actions: Actions;
   tools: ToolEntry[];
   codexRunning: boolean;
@@ -58,18 +52,15 @@ export function HomeScreen({
 }) {
   const gateway = useGatewayPayload(10_000);
   const usage = useTodayUsage();
-  const [refreshingAds, setRefreshingAds] = useState(false);
+
   const connected = new Set((gateway?.agents ?? []).filter((agent) => agent.enabled).map((agent) => agent.agent as string));
   const gatewayInUse = connected.size > 0;
   const pool = gateway?.pool ?? [];
 
-  const topAds = featuredAds(ads);
-  const topIdentities = new Set(topAds.map(adIdentity));
-  const adPool = (ads?.ads ?? []).filter((ad) => !isAdExpired(ad.expires_at) && !topIdentities.has(adIdentity(ad)));
   // 大横幅只放置顶位（top_ad / topAds），没有置顶位就不显示；推荐池里的赞助商只进下面的列表。
-  const heroes = topAds;
-  const rest = adPool.filter((ad) => ad.type === "sponsor");
-  const open = (ad: AdItem) => void actions.openExternalUrl(ad.url);
+
+
+
 
   // Codex 自动接管状态与提示：收进 Codex 卡底栏，异常或未开登录自启时再展开提醒。
   const takeover = autoTakeoverView(autoTakeover);
@@ -293,29 +284,9 @@ export function HomeScreen({
     ? `${t("本地服务")} · ${tf("端口 {0}", [gateway?.port ?? 0])}`
     : gatewayInUse ? `${t("本地服务")} · ${t("未运行")}` : `${t("本地服务")} · ${t("直连模式")}`;
 
-  const handleRefreshAds = async () => {
-    if (refreshingAds) return;
-    setRefreshingAds(true);
-    try {
-      await actions.refreshAds();
-    } finally {
-      setRefreshingAds(false);
-    }
-  };
 
-  const refreshAdsButton = (
-    <button
-      aria-busy={refreshingAds}
-      className="home-refresh-btn"
-      disabled={refreshingAds}
-      onClick={() => void handleRefreshAds()}
-      title={t("刷新推荐")}
-      type="button"
-    >
-      <RefreshCw aria-hidden="true" className={refreshingAds ? "animate-spin" : undefined} />
-      <span>{refreshingAds ? t("刷新中…") : t("刷新推荐")}</span>
-    </button>
-  );
+
+
 
   return (
     <div className="tp-page home-page">
@@ -357,109 +328,17 @@ export function HomeScreen({
         {usage.summary || !usage.error ? <TodayStats usage={usage.summary} /> : null}
       </CxSection>
 
-      {heroes.length ? (
-        <CxSection
-          aside={(
-            <span className="home-section-aside">
-              <span>{t("赞助商推荐：支持 Codex++ 的服务")}</span>
-              {refreshAdsButton}
-            </span>
-          )}
-          title={t("精选推荐")}
-        >
-          <div
-            className="home-heroes"
-            data-dense={heroes.length >= 3 || undefined}
-            data-single={heroes.length === 1 || undefined}
-            style={{ "--hero-cols": heroes.length } as CSSProperties}
-          >
-            {heroes.map((ad) => (
-              <div
-                className="home-hero"
-                key={adIdentity(ad)}
-                onClick={() => open(ad)}
-                onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); open(ad); } }}
-                role="link"
-                tabIndex={0}
-                title={`${ad.description}\n${ad.url}`}
-              >
-                {ad.image ? <img alt="" className="home-hero-image" src={ad.image} /> : <span className="home-hero-image home-hero-placeholder"><Sparkles aria-hidden="true" /></span>}
-                <div className="home-hero-body">
-                  <div className="home-hero-head">
-                    <strong>{formatAdTitle(ad.title)}</strong>
-                  </div>
-                  <p className="home-hero-text">{ad.description}</p>
-                  {ad.highlights?.length ? (
-                    <div className="home-hero-chips">
-                      {ad.highlights.filter(Boolean).slice(0, 4).map((item) => <span key={item}>{item}</span>)}
-                    </div>
-                  ) : null}
-                  <div className="home-hero-foot">
-                    <span className="home-hero-host">{adHost(ad.url)}</span>
-                    <span className="home-hero-cta">{t("了解更多")}<ArrowRight aria-hidden="true" /></span>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </CxSection>
-      ) : null}
 
-      {rest.length ? (
-        <CxSection aside={heroes.length ? undefined : refreshAdsButton} count={rest.length} title={t("更多赞助商")}>
-          <div className="home-sponsors">
-            {rest.map((ad) => (
-              <div
-                className="home-sponsor"
-                key={adIdentity(ad)}
-                onClick={() => open(ad)}
-                onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); open(ad); } }}
-                role="link"
-                tabIndex={0}
-                title={`${ad.description}\n${ad.url}`}
-              >
-                {ad.image ? <img alt="" className="home-sponsor-thumb" loading="lazy" src={ad.image} /> : <span className="home-sponsor-thumb home-hero-placeholder"><Sparkles aria-hidden="true" /></span>}
-                <div className="home-sponsor-body">
-                  <div className="home-sponsor-head">
-                    <strong>{formatAdTitle(ad.title)}</strong>
-                    {(ad.highlights ?? []).filter(Boolean).slice(0, 2).map((item) => <span className="home-sponsor-chip" key={item}>{item}</span>)}
-                  </div>
-                  <p className="home-sponsor-text">{ad.description}</p>
-                </div>
-                <ExternalLink aria-hidden="true" className="home-sponsor-go" />
-              </div>
-            ))}
-          </div>
-        </CxSection>
-      ) : null}
+
+
     </div>
   );
 }
 
 /// 卡片右上角显示落地页域名，点之前就知道会打开哪里。
-function adHost(url: string): string {
-  try {
-    return new URL(url).host.replace(/^www\./, "");
-  } catch {
-    return "";
-  }
-}
+
 
 /// 广告标题原样展示。
-function formatAdTitle(title: string) {
-  return title.trim() || title;
-}
+
 
 /// 广告的「同一家」判据：按落地 URL（去 query / 尾斜杠）比，退回标题。
-function adIdentity(ad: AdItem): string {
-  const url = (ad.url || "").trim();
-  if (url) {
-    try {
-      const parsed = new URL(url);
-      return `${parsed.host}${parsed.pathname}`.replace(/\/+$/, "").toLowerCase();
-    } catch {
-      return url.replace(/[?#].*$/, "").replace(/\/+$/, "").toLowerCase();
-    }
-  }
-  return (ad.title || "").trim().toLowerCase();
-}
