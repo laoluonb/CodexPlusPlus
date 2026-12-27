@@ -1,0 +1,88 @@
+name: Publish release from run artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Source workflow run ID with built release-asset-* artifacts"
+        required: true
+        type: string
+      tag:
+        description: "Release tag to publish (e.g. v2.9.20)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+      RUN_ID: ${{ inputs.run_id }}
+    steps:
+      - name: Download built artifacts from source run
+        run: |
+          set -euo pipefail
+          mkdir -p staged
+          gh run download "$RUN_ID" --repo "$GH_REPO" --pattern "release-asset-*" --dir raw
+          find raw -type f -exec mv -t staged {} +
+          ls -lh staged
+
+      - name: Generate SHA256SUMS.txt and latest.json
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const crypto = require("node:crypto");
+          const { execFileSync } = require("node:child_process");
+
+          const tag = process.env.TAG;
+          const repo = process.env.GH_REPO;
+          const dir = path.resolve("staged");
+          const release = JSON.parse(
+            execFileSync("gh", ["release", "view", tag, "--repo", repo, "--json", "body,tagName,assets"], { encoding: "utf8" })
+          );
+
+          const files = fs.readdirSync(dir).filter((f) => f !== "SHA256SUMS.txt" && f !== "latest.json").sort();
+          const hashes = new Map();
+          for (const name of files) {
+            const hash = crypto.createHash("sha256").update(fs.readFileSync(path.join(dir, name))).digest("hex");
+            hashes.set(name, hash);
+          }
+
+          const sumsText = [...hashes.keys()].sort().map((n) => `${hashes.get(n)}  ${n}\n`).join("");
+          fs.writeFileSync(path.join(dir, "SHA256SUMS.txt"), sumsText);
+
+          const isArm64 = (name) => /-arm64[-.]/i.test(name);
+          const names = [...hashes.keys(), "SHA256SUMS.txt"];
+          const assets = names
+            .sort((a, b) => Number(isArm64(a)) - Number(isArm64(b)) || a.localeCompare(b))
+            .map((name) => ({
+              name,
+              url: `https://github.com/${repo}/releases/download/${tag}/${encodeURIComponent(name)}`,
+              ...(hashes.has(name) ? { sha256: hashes.get(name) } : {}),
+            }));
+
+          const latest = {
+            version: tag,
+            prerelease: tag.includes("-"),
+            url: `https://github.com/${repo}/releases/tag/${tag}`,
+            body: release.body || "",
+            assets,
+          };
+          fs.writeFileSync(path.join(dir, "latest.json"), `${JSON.stringify(latest, null, 2)}\n`);
+          console.log("Prepared", assets.length, "assets + latest.json");
+          NODE
+
+      - name: Upload assets and publish Release
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" staged/* --clobber --repo "$GH_REPO"
+          gh release edit "$TAG" --draft=false --prerelease=false --latest --verify-tag --repo "$GH_REPO"
+          gh workflow run pages.yml --ref main --repo "$GH_REPO" || true
