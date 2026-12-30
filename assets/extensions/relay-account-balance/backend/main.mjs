@@ -51,7 +51,7 @@ export default function(){
   const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   async function renew(state){
     if(!state.sid)return 'renew_unavailable';
-    const headers={Accept:'application/json','X-Auth-Session':state.sid};
+    const headers={Accept:'application/json',Origin:state.origin,Referer:state.origin+'/','X-Auth-Session':state.sid};
     if(state.jar.size)headers.Cookie=[...state.jar].map(([k,v])=>k+'='+v).join('; ');
     for(let attempt=0;attempt<4;attempt++){
       const res=await fetch(state.origin+'/api/user/auth/refresh',{method:'POST',headers,redirect:'error',signal:AbortSignal.timeout(7000)});
@@ -93,6 +93,7 @@ export default function(){
     const sent=state.access;
     const headers={Accept:'application/json'};
     if(login)headers['Content-Type']='application/json';
+    if(login||logout){headers.Origin=state.origin;headers.Referer=state.origin+'/'}
     if(state.access){
       if(!status)headers.Authorization='Bearer '+state.access;
       if(logout){url.pathname='/api/user/auth/logout';if(state.sid)headers['X-Auth-Session']=state.sid}

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         中转站 · 账户余额
 // @namespace    codex-plus-plus
-// @version      1.4.5
+// @version      1.4.6
 // @description  New API 兼容站点账号登录与余额查询。定位逻辑改编自 Codex Relay Balance 0.3.7。
 // @match        app://-/*
 // @run-at       document-end
@@ -10,7 +10,7 @@
 codexPlus.extension((ctx)=>{ctx.effect(()=>{
   "use strict";
 
-  const VERSION = "1.4.5";
+  const VERSION = "1.4.6";
   const API_KEY = "__relayAccountBadge";
   const ROOT_ID = "relay-account-script";
   const PANEL_ID = "relay-account-panel";
