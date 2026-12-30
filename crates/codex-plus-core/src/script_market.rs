@@ -17,7 +17,6 @@ const MARKET_INDEX_MIRRORS: &[&str] = &[
 ];
 const MARKET_INDEX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 const MARKET_MIRROR_DELAY: std::time::Duration = std::time::Duration::from_millis(700);
-const MARKET_INDEX_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// 官方拓展的仓库所有者。精选清单里标了 `official` 的条目，仓库也必须属于这里列出的账号或组织，
 /// 才显示「官方」：清单写错或被误改时，别人的仓库也拿不到官方徽章。

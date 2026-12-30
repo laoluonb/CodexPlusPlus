@@ -1755,7 +1755,7 @@ impl LaunchHooks for DefaultLaunchHooks {
         // 远程控制开着时补上桌面镜像要的开关：Codex 窗口在后台、被挡住时照常出画面，不降帧。
         let mut launch_extra_args = crate::remote_control::with_mirror_launch_args(normalize_codex_extra_args(extra_args));
         // 手改配置也要校验，不能在地址无效时静默直连。
-        let proxy = crate::proxy::codex_launch_proxy(&_settings.codex_launch_proxy)?;
+        let proxy = crate::proxy::codex_launch_proxy(&settings.codex_launch_proxy)?;
         apply_codex_launch_proxy(&mut launch_extra_args, proxy);
         // 兼容服务开着时，让窗口信任它的自签证书（只认这一张，不关闭证书校验）。
         let home = instance.codex_home.clone().unwrap_or_else(crate::relay_config::default_codex_home_dir);
