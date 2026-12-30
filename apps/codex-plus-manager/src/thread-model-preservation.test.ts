@@ -379,8 +379,8 @@ describe("nullable restoration through existing upstream wrappers", () => {
       const sent: any[] = [];
       class Client {
         hostId = "local";
-        async sendRequest(method: string, params: any, options: any) {
-          sent.push({ method, params, options, hostId: this.hostId });
+        async sendRequest(method: string, params: any, options: any, signal?: AbortSignal) {
+          sent.push({ method, params, options, signal, hostId: this.hostId });
           return { thread: { id: "a" } };
         }
       }
@@ -428,6 +428,9 @@ describe("nullable restoration through existing upstream wrappers", () => {
         assert.equal(call.options, options);
         assert.equal(call.hostId, "local");
       }
+      const { signal } = new AbortController();
+      await client.sendRequest("thread/sample", { threadId: "a" }, { timeoutMs: 45_000 }, signal);
+      assert.equal(sent.at(-1).signal, signal, "预测的取消信号须穿过已安装的请求包装层");
     });
   }
 
@@ -530,15 +533,15 @@ describe("nullable restoration through existing upstream wrappers", () => {
       assert.equal(unsubscribed, false, "subscription must be restored before turn/start");
       assert.equal(calls.some((call) => call.method === "turn/start"), true);
 
-      // 2) 有手动覆盖：卸载超时应恢复订阅、清 pending 并抛准确错误（不发送 turn/start）。
+      // 2) 有手动覆盖：卸载超时应恢复订阅、清 pending 并在原窗口只发送一次。
       storage.set('codex-plus:thread-context:["thread","gpt-6.2-sol"]', `400000:${now}`);
       calls.length = 0;
-      await assert.rejects(
-        client.sendRequest("turn/start", { threadId: "thread", model: "gpt-6.2-sol" }),
-        /重启 Codex.*恢复默认/,
-      );
+      await client.sendRequest("turn/start", { threadId: "thread", model: "gpt-6.2-sol" });
       assert.equal(unsubscribed, false, "subscription must be restored on override timeout");
-      assert.equal(calls.some((call) => call.method === "turn/start"), false);
+      assert.equal(calls.filter(call => call.method === "turn/start").length, 1);
+      const methods = calls.map(call => call.method);
+      assert.ok(methods.lastIndexOf("thread/resume") > methods.indexOf("thread/unsubscribe"));
+      assert.ok(methods.lastIndexOf("thread/resume") < methods.indexOf("turn/start"));
       assert.equal(context.window.__codexPlusContextRefreshPending?.size ?? 0, 0);
     });
   }

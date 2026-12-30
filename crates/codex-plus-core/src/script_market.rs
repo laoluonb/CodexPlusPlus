@@ -25,6 +25,7 @@ pub const OFFICIAL_OWNERS: &[&str] = &["BigPizzaV3"];
 
 const MARKET_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const MARKET_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const MARKET_INDEX_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScriptMarketManifest {
