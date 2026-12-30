@@ -7,29 +7,37 @@ permissions:
   contents: write
 
 jobs:
-  merge:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-      - name: Run 3-way merge of main (ae4ced6) + upstream v2.9.27 (0955005)
+          ref: sync/v2.9.27
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Regenerate renderer-inject.js & verify version 2.9.27
+        run: |
+          set -euo pipefail
+          node scripts/assemble-renderer-inject.mjs
+          if git grep -nE '^(<<<<<<< |=======$|>>>>>>> )' -- ':!*.md' ':!*.txt' ':!*.test.*'; then
+            echo "ERROR: Conflict markers still present!"
+            exit 1
+          fi
+          node scripts/release-meta.mjs check 2.9.27
+      - name: TypeScript typecheck
+        run: |
+          set -euo pipefail
+          npm --prefix apps/codex-plus-manager ci --no-audit --no-fund
+          npm --prefix apps/codex-plus-manager run check
+      - name: Commit regenerated renderer-inject
         run: |
           set -euo pipefail
           git config user.name "laoluonb"
           git config user.email "laoluonb@users.noreply.github.com"
-          git checkout -B sync/v2.9.27 ae4ced6
-          git fetch https://github.com/BigPizzaV3/CodexPlusPlus.git main
-          set +e
-          git merge --no-commit --no-ff FETCH_HEAD
-          MERGE_EXIT=$?
-          set -e
-          git diff --name-only --diff-filter=U | sort > .merge-conflicts.txt
-          echo "MERGE_EXIT=$MERGE_EXIT, conflicts=$(wc -l < .merge-conflicts.txt)"
-          cat .merge-conflicts.txt
-          # Keep .github/workflows from ae4ced6 so GITHUB_TOKEN can push
-          git checkout ae4ced6 -- .github/workflows/
-          git rm -f --ignore-unmatch .github/workflows/merge-helper.yml || true
-          git add -A
-          git commit -m "wip: 3-way merge of fork ae4ced6 with upstream v2.9.27 (0955005)"
-          git push -f origin sync/v2.9.27
+          if ! git diff --quiet; then
+            git add assets/inject/renderer-inject.js assets/inject/renderer-inject/manifest.json
+            git commit -m "chore: regenerate renderer-inject.js and manifest.json for v2.9.27"
+            git push origin sync/v2.9.27
+          fi
